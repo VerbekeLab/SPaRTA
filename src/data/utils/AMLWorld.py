@@ -79,7 +79,7 @@ def load_transactions_amlworld(type_dataset='HI-Small'):
     transactions = transactions[transactions['from_account'] != transactions['to_account']]
 
     # Coerce amount and drop rows with a missing/non-numeric value: a NaN amount would
-    # otherwise collapse into a phantom zero-weight, zero-count edge in construct_network's
+    # otherwise collapse into a phantom zero-weight, zero-count edge in window_graph's
     # groupby.agg, indistinguishable from a genuine zero-amount transaction.
     transactions['amount'] = pd.to_numeric(transactions['amount'], errors='coerce')
     n_bad_amount = int(transactions['amount'].isna().sum())

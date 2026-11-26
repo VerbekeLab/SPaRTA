@@ -19,9 +19,16 @@
 # Every dataset MUST keep the same axis sizes (N_TIMING / N_K / N_TASK) so a single
 # --array range fits all three.
 #
+# Pipeline order per dataset (each stage reads what the previous one wrote):
+#   extract_features_dynamic.slurm  features + tile labels + label_definition.json (fresh datasets)
+#   relabel.slurm                   tile labels + marker for feature tables that already exist
+#   build_windows.slurm             per-tag window store (refuses a tag without the marker)
+#   train_*.slurm                   the (timing x K x task) sweeps
+#   collect.slurm / extra_metrics.slurm, then scripts/audit_test_sets.py
+#
 # Edit the grid HERE and keep every script's --array range in sync with the counts:
-#   extract_features_dynamic.slurm        : 0 .. N_TIMING-1              (= 3 for 4 combos)
-#   train_lstm.slurm/train_baseline.slurm : 0 .. N_TIMING*N_K*N_TASK-1   (= 23 for 4*3*2)
+#   extract_features_dynamic / relabel / build_windows.slurm : 0 .. N_TIMING-1              (= 3 for 4 combos)
+#   train_lstm.slurm/train_baseline.slurm etc.               : 0 .. N_TIMING*N_K*N_TASK-1   (= 23 for 4*3*2)
 # Run `bash slurm/sweep_common.sh` to print the ranges and the per-dataset grids.
 
 # Datasets (the valid SPARTA_DATASET values; their type_dataset comes from
@@ -32,8 +39,8 @@ DATASETS=(AMLWorld AMLSim Tide)
 #   2 (default) = the paper's features, 3x3 picture of the 2-hop ego network (90 columns)
 #   1           = the first-order baseline: only the node's own in-/out-edges (20 columns)
 # Pick it per submission: `SPARTA_ORDER=1 bash slurm/submit.sh <script> <Dataset>` (sbatch forwards
-# the environment). ORDER_SUFFIX is the infix the python side puts in the run tag / static stems
-# ("" or "_o1"), so SPARTA_RUN_TAG below keeps matching src/utils/setup.py:run_tag. The grid
+# the environment). ORDER_SUFFIX is the infix the python side puts in the run tag ("" or "_o1"),
+# so SPARTA_RUN_TAG below keeps matching src/utils/setup.py:run_tag. The grid
 # itself (tags, K, tasks, array ranges) is the same for both orders.
 SPARTA_ORDER="${SPARTA_ORDER:-2}"
 case "$SPARTA_ORDER" in
@@ -78,8 +85,9 @@ resolve_dataset_arg() {
 #   echo on  : window = [end - DAYS_ECHO days, end], decayed; width ignored -> tag {g}_echo{DAYS}
 #   echo off : window = [end - TIME_WIDTH,     end], plain                  -> tag {g}_w{WIDTH}
 # where g = {time_type[0]}{time_step}. NOTE: days_echo is always in DAYS regardless of
-# time_type; time_width is in units of time_type. Keep step <= window everywhere, or
-# transactions between anchors are silently dropped.
+# time_type; time_width is in units of time_type. The window must contain the anchor's tile
+# [end - step, end) (labels and rows come from the tile): step <= window everywhere, which the
+# extraction and relabel code enforce with a ValueError.
 
 AMLWorld_TIME_TYPE=hours
 AMLWorld_TIME_STEP=6
@@ -105,8 +113,8 @@ Tide_TIMING_DAYS=(3 7 3 3)
 Tide_TIMING_WIDTH=(2 2 2 3)
 Tide_KS=(3 5 7)                       # lookback (K-1)*2d + 3d echo = 7 / 11 / 15 days
 
-# Free re-slice axis (NO re-extraction — build_sequence_dataset re-windows existing
-# snapshots): task; K is per dataset above.
+# Free re-slice axis (NO re-extraction — the window store derives every (K, task) window set
+# from the same per-tag block): task; K is per dataset above.
 TASKS=(nowcast forecast)
 
 N_TIMING=4        # identical for every dataset (uniform --array ranges)
@@ -122,8 +130,8 @@ _grid() {
     printf '%s' "${!ref}"
 }
 
-# Export the timing env for timing-combo index $1 of the ACTIVE dataset (used by both
-# extraction and training). Always sets every SPARTA_TIME_* knob; resolve_timing/run_tag
+# Export the timing env for timing-combo index $1 of the ACTIVE dataset (used by extraction,
+# relabelling, window building and training). Always sets every SPARTA_TIME_* knob; resolve_timing/run_tag
 # (src/utils/setup.py) pick the ones that matter for this combo's echo setting, so
 # SPARTA_RUN_TAG == {D}_TIMING_LABELS[$1].
 set_timing_env() {
@@ -132,7 +140,6 @@ set_timing_env() {
         echo "ERROR: set_timing_env needs SPARTA_DATASET — call resolve_dataset_arg first." >&2
         exit 1
     fi
-    export SPARTA_TIME_DYNAMIC=true
     export SPARTA_TIME_TYPE="$(_grid TIME_TYPE)"
     export SPARTA_TIME_STEP="$(_grid TIME_STEP)"
     export SPARTA_ECHO="$(_grid TIMING_ECHO "$t")"
@@ -143,7 +150,7 @@ set_timing_env() {
     export SPARTA_RUN_TAG="$(_grid TIMING_LABELS "$t")${ORDER_SUFFIX}"
 }
 
-# Decode a 1D extraction index (timing combo) from $1; sets the timing env.
+# Decode a 1D index (timing combo) from $1 — extraction, relabel, window store; sets the timing env.
 # The dataset comes separately from resolve_dataset_arg.
 decode_extract() {
     set_timing_env "$1"
@@ -165,7 +172,7 @@ decode_train() {
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     echo "N_TIMING=$N_TIMING N_K=$N_K N_TASK=$N_TASK (datasets submitted separately: ${DATASETS[*]})"
     echo "neighbourhood order: SPARTA_ORDER=$SPARTA_ORDER (run-tag infix '${ORDER_SUFFIX}')"
-    echo "extract array range (per dataset) : 0-$(( N_TIMING - 1 ))"
+    echo "extract/relabel/build_windows array range (per dataset) : 0-$(( N_TIMING - 1 ))"
     echo "train   array range (per dataset) : 0-$(( N_TIMING * N_K * N_TASK - 1 ))"
     for SPARTA_DATASET in "${DATASETS[@]}"; do
         tags="${SPARTA_DATASET}_TIMING_LABELS[@]"

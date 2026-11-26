@@ -12,10 +12,13 @@
 # ARRAY = one task per TIMING COMBO, so 0..N_TIMING-1 (= 0-3), NOT the 0-23 the training arrays
 # use — K and task are free re-slices of the same store. Keep in sync with slurm/sweep_common.sh.
 #
-# PREREQUISITE: extract_features_dynamic.slurm has finished FOR THIS DATASET. Chain the whole
-# thing together with dependencies:
-#   ext=$(sbatch --parsable slurm/extract_features_dynamic.slurm AMLWorld)
-#   win=$(sbatch --parsable --dependency=afterok:$ext slurm/build_windows.slurm AMLWorld)
+# PREREQUISITE: the tag's feature directory carries the tile-label marker (label_definition.json),
+# i.e. extract_features_dynamic.slurm (fresh extraction) or relabel.slurm (feature tables from
+# the old label definition) has finished FOR THIS DATASET. build_store refuses a tag without it,
+# and the store itself records label_def so a store built from old labels is refused at load time.
+# Chain the whole thing together with dependencies:
+#   rel=$(sbatch --parsable slurm/relabel.slurm AMLWorld)     # or extract_features_dynamic.slurm
+#   win=$(sbatch --parsable --dependency=afterok:$rel slurm/build_windows.slurm AMLWorld)
 #   sbatch --dependency=afterok:$win slurm/train_baseline.slurm    AMLWorld
 #   sbatch --dependency=afterok:$win slurm/train_baseline_nn.slurm AMLWorld
 #   sbatch --dependency=afterok:$win slurm/train_lstm.slurm        AMLWorld

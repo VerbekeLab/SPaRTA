@@ -2,59 +2,69 @@
 
 Two YAML files drive the pipeline. Load them with `src.utils.setup.load_config`.
 Both are **indexed by the active `dataset`** — every dataset you use needs its own block
-or downstream `config[dataset]` lookups will `KeyError`.
+or downstream `config[dataset]` lookups will `KeyError`. Each file also has a `defaults:` key that
+only holds YAML anchors (`&sequence`, `&timeseries`, ...) shared by the dataset blocks; no script reads it.
 
 | File | Controls | Read by |
 |------|----------|---------|
-| [`data/config.yaml`](data/config.yaml) | which dataset, how the network/snapshots are built | `measure_calculation.py`, all experiment scripts |
-| [`methods/config.yaml`](methods/config.yaml) | which experiment runs, where features live | the `scripts/experiment_*.py` |
+| [`data/config.yaml`](data/config.yaml) | which dataset, how the snapshots (grid, windows, echo) are built, the K / task / test-band defaults | `measure_calculation.py`, `relabel_snapshots.py`, the window store, all experiment scripts |
+| [`methods/config.yaml`](methods/config.yaml) | model hyperparameters, Optuna budgets and search spaces, where the features live | the `scripts/experiment_*.py` |
+
+The sweep (`slurm/`) overrides the timing and K/task of the data config through `SPARTA_*` environment
+variables (`resolve_timing`, `resolve_sequence` in `src/utils/setup.py`), so the YAML only holds the defaults.
 
 ---
 
 ## `data/config.yaml`
 
-### `parameters` — global switches
+### `parameters` — global switch
 | Key | Meaning | Values |
 |-----|---------|--------|
 | `dataset` | Active dataset. Selects the block below and the loader. | `AMLWorld`, `AMLSim`, `Tide` |
-| `time_dynamic` | `False` → one static network. `True` → a sequence of time-windowed snapshots. | `True` / `False` |
+
+There is no static/aggregated mode any more: every dataset is built as a sequence of time-windowed snapshots
+(the old `time_dynamic` switch and the `n_channels` key were removed with the static family and the static CNN).
 
 ### `<dataset>` — per-dataset block (keyed by the active `dataset`)
 | Key | Meaning | Read by |
 |-----|---------|---------|
-| `type_dataset` | Variant passed to the loader; also the output-file prefix. e.g. `HI-Small` (AMLWorld), `AMLSim`, `HI` (Tide → `data/Tide/generated_transactions_HI.csv`). | loaders, output filenames |
-| `n_channels` | Feature channels per node, reshaped to `(n_channels, 3, 3)` for the CNN. | `experiment_CNN.py` only |
+| `type_dataset` | Variant passed to the loader; also the output-file prefix. e.g. `HI-Small` (AMLWorld), `AMLSim`, `HI` (Tide → `data/Tide/generated_edges_HI.csv`). | loaders, output filenames |
 
-### `<dataset>.network_construction` — **only used when `time_dynamic: True`**
+### `<dataset>.network_construction`
 | Key | Meaning |
 |-----|---------|
-| `time_type` | Time unit for the windows: `hours`, `days`, `weeks`, `months`. |
-| `time_step` | Stride between consecutive snapshots (in `time_type` units). |
-| `time_width` | Width of each snapshot window (in `time_type` units). `step < width` ⇒ overlapping windows. |
-| `echo` | If `True`, weight edges by exponential time-decay toward the window end (recent = heavier). |
-| `days_echo` | Echo half-life control. When `echo: True` the window is forced to `[end − days_echo, end]` and decay reaches 0.01 at `days_echo` (`γ = −ln(0.01)/days_echo`). |
+| `time_type` | Time unit for the grid: `hours`, `days`, `weeks`, `months`. |
+| `time_step` | Stride between consecutive snapshots (in `time_type` units). It is also the length of each anchor's **tile** `[end − time_step, end)`, whose accounts are the rows and whose laundering transactions are the labels of that snapshot. |
+| `time_width` | Width of each feature window (in `time_type` units). `step < width` ⇒ overlapping windows. Must be `>= time_step` (the window has to contain the tile), else a `ValueError`. |
+| `echo` | If `True`, weight the feature graph's edges by exponential time-decay toward the window end (recent = heavier). Labels are never decay-weighted. |
+| `days_echo` | Echo half-life control. When `echo: True` the feature window is forced to `[end − days_echo, end]` and decay reaches 0.01 at `days_echo` (`γ = −ln(0.01)/days_echo`). `days_echo` days must be `>= time_step` (same containment rule). |
+
+### `<dataset>.sequence` — windowing and split defaults
+| Key | Meaning |
+|-----|---------|
+| `K` | Number of snapshots per window. |
+| `task` | `nowcast` (window `[a−K+1 … a]`) or `forecast` (window `[a−K … a−1]`, anchor withheld). Both tasks score the same rows. |
+| `n_test_anchors` | The last `n_test_anchors` snapshots are the test band. It does **not** depend on K or task, so a dataset has one test set. |
+| `n_val_anchors` | The band before the test band, used for Optuna and early stopping. |
 
 ---
 
 ## `methods/config.yaml`
 
-| Key | Meaning |
-|-----|---------|
-| `experiment` | Selects which `<dataset>.<experiment>` block to read for `data_directory`. Comment lists `features_NN` / `features_XGBoost`. |
-| `<dataset>.<experiment>.data_directory` | Where `measure_calculation.py` wrote the feature/label CSVs. **This is the only HP block value the code currently reads.** |
+One block per experiment under each dataset. Every block carries `data_directory` (where `measure_calculation.py`
+wrote the feature/label tables, `results/features/`) and, where tuned, `n_trials`, `patience`, `storage`
+(per-study SQLite under `results/tuning/`), `pruner` and `search_space`.
 
-### ⚠️ Currently-ignored keys
-The remaining hyperparameters under each experiment block are **not wired up**:
+| Block | Read by | What it holds |
+|-------|---------|---------------|
+| `timeseries` | `scripts/experiment_LSTM.py` | LSTM / Transformer Optuna budget (`n_trials`), `patience`, `pruner`, `search_space` |
+| `cnn_seq` | `scripts/experiment_CNN_LSTM.py` | the same for the per-frame-CNN models (CNN-LSTM, CNN-Transformer), plus the frame-encoder search entries |
+| `baselines` | `scripts/experiment_baseline.py` (also the local view) | XGBoost (`n_trials`, `xgb_search_space`, `xgb_early_stopping_rounds`), MLP (`nn_n_trials`, `nn_search_space`, `patience`), IsolationForest (`iforest`) |
+| `gnn` | `scripts/experiment_GNN.py` | fixed GraphSAGE hyperparameters (`layers`, `hidden`, `dropout`, `lr`, ...); no Optuna |
 
-- NN (`num_layers`, `hidden_size`, `output_size`, `n_epochs`, `learning_rate`) and
-  XGBoost (`n_estimators`, `max_depth`, `learning_rate`, `subsample`, `colsample_bytree`)
-  are **hardcoded** in [`scripts/experiment_features.py`](../scripts/experiment_features.py),
-  not loaded from this file.
-- `experiment_features.py` always runs **all three** models (LogReg + XGBoost + NN);
-  the `experiment` value does not switch between them.
-- `experiment_CNN.py` reads only `n_channels` from the data config; its HPs come from Optuna.
-
-So today, editing those numbers here has **no effect**. See the note below.
+The top-level `experiment` key and the `features_*` / `CNN` blocks of the static family no longer exist.
+Changing a `search_space` categorical invalidates the existing study: delete the matching
+`results/tuning/<study>.db` (and `_best_trial.pt`) first.
 
 ---
 
@@ -63,25 +73,12 @@ So today, editing those numbers here has **no effect**. See the note below.
 | I want to… | Edit |
 |------------|------|
 | Switch dataset | `data/config.yaml → parameters.dataset` (add a matching block in **both** files) |
-| Static vs. snapshot features | `data/config.yaml → parameters.time_dynamic` |
-| Resize/re-stride snapshot windows | `data/config.yaml → <dataset>.network_construction.time_*` |
+| Resize/re-stride snapshot windows | `data/config.yaml → <dataset>.network_construction.time_*` (keep `time_width >= time_step`) |
 | Turn time-decay on/off | `data/config.yaml → <dataset>.network_construction.echo` / `days_echo` |
-| Change the CNN input channel count | `data/config.yaml → <dataset>.n_channels` |
-| Point experiments at a feature dir | `methods/config.yaml → <dataset>.<experiment>.data_directory` |
-| Change NN/XGBoost HPs | **not via config yet** — edit `scripts/experiment_features.py` directly |
+| Change K, the task or the val/test bands | `data/config.yaml → <dataset>.sequence` |
+| Change an Optuna budget or search space | `methods/config.yaml → <dataset>.<block>` |
+| Point experiments at a feature dir | `methods/config.yaml → <dataset>.<block>.data_directory` |
 
----
-
-## My take
-
-The data config is clean and fully wired. The methods config, by contrast, is mostly
-**aspirational**: it advertises model hyperparameters that the scripts ignore, which is
-misleading for anyone tuning from here. Two ways to fix the gap (recommended, not done):
-
-1. **Make the config authoritative (preferred).** In `experiment_features.py`, replace the
-   hardcoded `hidden_size`/`num_layers`/`n_epochs`/… with reads from `experiment_params`,
-   and let `experiment` actually select which model(s) run. One config, one source of truth.
-2. **Or trim the config** to just `data_directory` until the HPs are wired, so it stops
-   promising knobs that do nothing.
-
-Until then this README documents reality (what the code reads) rather than intent.
+A new grid or window (`time_step`, `time_width`, `echo`, `days_echo`) is a new run tag and needs its own feature
+extraction. Changing only the label rule (the tile definition) leaves the features valid: re-run the relabel stage
+(`slurm/relabel.slurm`, see `slurm/README.md`) and rebuild the window stores before training.

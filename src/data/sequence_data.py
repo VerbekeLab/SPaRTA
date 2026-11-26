@@ -1,13 +1,19 @@
 # Sequence dataset for the time-series experiments (LSTM / Transformer / XGBoost).
-# Builds K-step windows over the per-snapshot SPaRTA feature CSVs written by
-# measure_calculation.py (time_dynamic=True). A sample is one (node, anchor) pair;
-# multiple anchors per node slide across the T snapshots. Masking handles internal
-# padding (a node present at steps t and t+2 but absent at t+1). Minimalist style —
-# mirrors notebooks/test_timeseries.ipynb; reuses repo building blocks unchanged.
+# Builds K-step windows over the per-snapshot SPaRTA feature tables written by
+# measure_calculation.py. A sample is one (node, anchor) pair; multiple anchors per node slide
+# across the T snapshots. Masking handles internal padding (a node present at steps t and t+2
+# but absent at t+1) and cold starts (a node with no feature row in any of the K steps).
+#
+# ROWS AND LABELS (anchor-tile-v1). The rows of anchor a are the accounts with >= 1 transaction
+# in the anchor's own step interval (its TILE), and y is their laundering flag on that tile — the
+# labels table of snapshot a holds exactly these accounts (ANCHOR_LABELS_CONTRACT.md §2/§3.2).
+# The FEATURES stay on the echo/width window, so a tile-active node always has a feature row at
+# its anchor, while its earlier K-1 (nowcast) / K (forecast) steps may be absent: those cold-start
+# rows are KEPT (has_history() tells them apart). The one definition of the rows + labels is
+# window_store.windows_from_store; this module loads snapshots and exposes the compact form.
 import os
 
 import numpy as np
-import pandas as pd
 import torch
 
 from src.data.utils.dates import define_dates
@@ -35,7 +41,7 @@ def _snapshot_index(anchor, step, K, task):
 
 
 def _expand_windows(values, idx):
-    """Rebuild the dense (X, mask) pair from the deduplicated cache layout:
+    """Rebuild the dense (X, mask) pair from the compact layout:
     `values` [M, F] holds each present (snapshot, node) feature row once and
     `idx` [N, K] points into it (-1 = node absent at that step)."""
     mask = idx >= 0
@@ -47,9 +53,18 @@ def _expand_windows(values, idx):
 
 
 def _load_snapshot(i, type_dataset, suffix, features_dir):
-    """Read snapshot i's features + labels (Parquet preferred, legacy CSV fallback),
-    validate the active order's columns (90 for order 2, 20 for order 1), return a node-indexed
-    DataFrame of the features plus an `is_laundering` column."""
+    """Read snapshot i's features + labels (Parquet preferred, legacy CSV fallback), validate the
+    active order's columns (90 for order 2, 20 for order 1) and return the node-indexed frame:
+    the feature columns plus
+
+      is_laundering  float  the node's laundering flag on the anchor's TILE (0 for inactive nodes)
+      active         bool   True iff the node has a row in the labels table, i.e. >= 1 transaction
+                            in the tile — the nodes that are samples of this anchor
+
+    The labels table holds only the tile-active accounts (contract §3.2), so a feature node
+    missing from it is INACTIVE, not negative: it must never be scored or trained on as a 0. The
+    labels' accounts must all be feature nodes (the tile lies inside the feature window); anything
+    else means a stale or mismatched labels file and raises rather than being silently dropped."""
     cols = _columns()
     feat_stem = os.path.join(features_dir, f"{type_dataset}_dynamic_{i}_features{suffix}")
     label_stem = os.path.join(features_dir, f"{type_dataset}_dynamic_{i}_labels{suffix}")
@@ -57,13 +72,12 @@ def _load_snapshot(i, type_dataset, suffix, features_dir):
     if feat_path is None:
         raise ValueError(
             f"Missing features file {feat_stem}.parquet (or legacy .csv). Regenerate "
-            f"the 90-column dynamic features with src/methods/measure_calculation.py "
-            f"(time_dynamic=True)."
+            f"the dynamic features with src/methods/measure_calculation.py."
         )
     if find_table(label_stem) is None:
         raise ValueError(
             f"Missing labels file {label_stem}.parquet (or legacy .csv). Regenerate "
-            f"with src/methods/measure_calculation.py (time_dynamic=True)."
+            f"with src/methods/measure_calculation.py or scripts/relabel_snapshots.py."
         )
 
     features = load_table(feat_stem, dtype={"node": str})
@@ -77,20 +91,39 @@ def _load_snapshot(i, type_dataset, suffix, features_dir):
             f"{len(missing)} of the {len(cols)} required feature columns for neighbourhood "
             f"order {resolve_order()} (first missing: {missing[0]}). Either this is the legacy "
             f"19-column variant or the features were extracted with a different SPARTA_ORDER; "
-            f"regenerate with src/methods/measure_calculation.py (time_dynamic=True)."
+            f"regenerate with src/methods/measure_calculation.py."
         )
+    features = features.set_index("node")
+    if not features.index.is_unique:
+        raise ValueError(f"{feat_path} lists a node more than once; one row per node is required.")
 
     labels = load_table(label_stem)
     # Labels file has exactly 2 columns: Account + the label (old files say
     # "Is Laundering", regenerated ones "is_laundering"). Positional rename handles both.
     labels = labels.rename(columns={labels.columns[0]: "Account", labels.columns[1]: "is_laundering"})
     labels["Account"] = labels["Account"].astype(str)
+    lab = labels.set_index("Account")["is_laundering"]
+    if not lab.index.is_unique:
+        raise ValueError(f"{label_stem} lists an account more than once; one row per account is required.")
+    if not lab.isin((0, 1)).all():
+        raise ValueError(f"{label_stem}: is_laundering must be 0/1 (found NaN or other values).")
 
-    merged = features.merge(
-        labels[["Account", "is_laundering"]], left_on="node", right_on="Account", how="left"
-    )
-    merged["is_laundering"] = merged["is_laundering"].fillna(0).astype(float)
-    return merged.set_index("node")
+    pos = features.index.get_indexer(lab.index)
+    if (pos < 0).any():
+        n_bad = int((pos < 0).sum())
+        raise ValueError(
+            f"{label_stem}: {n_bad} of its {len(lab)} accounts have no row in {feat_path} "
+            f"(e.g. {lab.index[pos < 0][:3].tolist()}). The labels must be the tile-active subset "
+            f"of the feature nodes — a stale or mismatched labels file; regenerate with "
+            f"scripts/relabel_snapshots.py.")
+
+    y = np.zeros(len(features), dtype=float)
+    y[pos] = lab.to_numpy(dtype=float)
+    active = np.zeros(len(features), dtype=bool)
+    active[pos] = True
+    features["is_laundering"] = y
+    features["active"] = active
+    return features
 
 
 def build_sequence_windows(dataset, type_dataset, echo, K, task,
@@ -102,7 +135,7 @@ def build_sequence_windows(dataset, type_dataset, echo, K, task,
 
     values  float32 [M, F]  each present (snapshot, node) feature row, ONCE (F=90)
     idx     int32   [N, K]  idx[sample, step] -> row of `values`; -1 = node absent that step
-    y       float32 [N]     is_laundering of the node at its anchor snapshot
+    y       float32 [N]     the node's laundering flag on its anchor's TILE
     anchors int     [N]     anchor snapshot index per sample
     nodes   object  [N]     node id per sample
 
@@ -112,144 +145,67 @@ def build_sequence_windows(dataset, type_dataset, echo, K, task,
     experiments keep this form and gather per batch instead. Use build_sequence_dataset() only
     when a consumer genuinely needs the whole dense tensor at once.
 
-    Sources, in order: the prebuilt per-tag window store (`store_dir`, seconds — see
-    src/data/window_store.py), this combo's .npz cache, then a full re-assembly from the
-    per-snapshot feature files (~40 min at AMLWorld scale). `require_prebuilt` turns the last
-    two into a hard failure, which is what a GPU job wants: paying that re-assembly with an
-    accelerator allocated and idle is the failure mode Stage 1.5 exists to remove.
-    `mmap_values` memory-maps the store's `values` instead of reading it into RAM — for a
-    caller that only needs the rows (idx, y, anchors, nodes), e.g. experiment_GNN.py.
+    A sample = (node, anchor) for every valid anchor (nowcast a in [K-1 .. T-1], forecast
+    a in [K .. T-1]) and every node ACTIVE in the anchor's tile; the K-step window is mapped to
+    snapshots [a-K+1 .. a] (nowcast) / [a-K .. a-1] (forecast). Nodes with no feature row at any
+    window step (all-absent, `has_history(idx)` False) are kept. The population and labels are
+    therefore the same for every K and both tasks — forecast only starts one anchor later.
 
-    A sample = (node, anchor): for each valid anchor a (nowcast a in [K-1 .. T-1],
-    forecast a in [K .. T-1]) and each node present at snapshot a, emit one K-step
-    window mapped to snapshots [a-K+1 .. a] (nowcast) / [a-K .. a-1] (forecast).
+    There is ONE definition of those rows: window_store.windows_from_store, applied to the
+    prebuilt per-tag window store (`store_dir`, seconds — see src/data/window_store.py). When no
+    store exists it is built from the feature files first (~40 min at AMLWorld scale), and
+    written to `store_dir` when one is given. `require_prebuilt` turns that build into a hard
+    failure, which is what a GPU job wants: paying it with an accelerator allocated and idle is
+    the failure mode Stage 1.5 exists to remove. `mmap_values` memory-maps the store's `values`
+    instead of reading it into RAM — for a caller that only needs the rows (idx, y, anchors,
+    nodes), e.g. experiment_GNN.py.
+
+    `cache_dir` and `use_cache` are obsolete (the per-combo .npz cache is gone) and ignored; they
+    stay in the signature so existing callers keep working.
     """
     if task not in ("nowcast", "forecast"):
         raise ValueError(f"task must be 'nowcast' or 'forecast', got {task!r}")
 
     suffix = "_echo" if echo else ""
 
-    # --- Fast path: the prebuilt per-tag store. Checked BEFORE the transaction load below,
-    # because T comes from its meta.json — so a job with a store never parses the raw
-    # transaction file (hundreds of MB) merely to count snapshots. Imported here rather than at
-    # module scope: window_store reads _load_snapshot/_snapshot_index from THIS module.
+    # Imported here rather than at module scope: window_store reads _load_snapshot/_snapshot_index
+    # from THIS module.
     from src.data import window_store
 
     if store_dir is not None and window_store.store_exists(store_dir, type_dataset, suffix):
         # mmap=False by default: callers gather from `values` many times (once per batch), so
-        # it belongs in RAM rather than being paged out of a memmap on every touch.
+        # it belongs in RAM rather than being paged out of a memmap on every touch. A store of
+        # another format / label definition raises here, naming the rebuild command.
         store = window_store.load_window_store(store_dir, type_dataset, suffix, mmap=mmap_values)
         return window_store.windows_from_store(store, K, task)
 
     if require_prebuilt:
         raise SystemExit(
-            f"No prebuilt window store for {type_dataset}{suffix} under {store_dir!r}, and "
-            f"require_prebuilt is set (SPARTA_REQUIRE_WINDOWS).\n"
+            f"No usable (format-{window_store.FORMAT_VERSION}) window store for {type_dataset}{suffix} "
+            f"under {store_dir!r}, and require_prebuilt is set (SPARTA_REQUIRE_WINDOWS).\n"
             f"Build it first:  sbatch slurm/build_windows.slurm <Dataset>\n"
-            f"Or unset SPARTA_REQUIRE_WINDOWS to re-assemble from the feature files "
+            f"Or unset SPARTA_REQUIRE_WINDOWS to assemble it from the feature files "
             f"(~40 min of single-threaded pandas, with this job's GPU idle).")
 
-    # Derive T from the dataset's daily snapshot grid.
+    # No store: T comes from the dataset's snapshot grid (the one thing that needs the raw
+    # transactions), then the store is assembled from the feature files and the windows derived.
     if transactions is None:
         transactions = load_transactions(dataset, type_dataset)
     _, end_dates = define_dates(transactions["timestamp"], time_step, time_width, time_type)
     T = len(end_dates)
+    if store_dir is not None:
+        window_store.build_store(store_dir, type_dataset, suffix, features_dir, T)
+        store = window_store.load_window_store(store_dir, type_dataset, suffix, mmap=mmap_values)
+    else:
+        store = window_store.assemble_store(type_dataset, suffix, features_dir, T)
+    return window_store.windows_from_store(store, K, task)
 
-    if T < K:
-        raise ValueError(
-            f"Dataset {dataset}/{type_dataset} has T={T} snapshots but K={K}; "
-            f"need T >= K. Skip this dataset or lower K."
-        )
 
-    # Optional cache keyed by (type_dataset, echo, K, task, T) — T is included so a
-    # feature regeneration that changes the snapshot count invalidates the stale cache.
-    # cache_dir=None disables caching entirely (see setup.resolve_ts_cache_dir).
-    use_cache = use_cache and cache_dir is not None
-    cache_path = None if cache_dir is None else os.path.join(
-        cache_dir, f"{type_dataset}{suffix}_K{K}_T{T}_{task}.npz")
-    if use_cache and os.path.exists(cache_path):
-        d = np.load(cache_path, allow_pickle=True)
-        if "X" in d.files:
-            # Legacy full-window dump (pre-dedup format): wrap it in the compact contract
-            # rather than reject it. reshape is a VIEW of the loaded X, so this costs only the
-            # index array — it just carries no dedup saving, unlike a real compact source.
-            X_legacy, mask_legacy = d["X"], d["mask"]
-            n, k = mask_legacy.shape
-            idx_legacy = np.arange(n * k, dtype=np.int32).reshape(n, k)
-            idx_legacy[~mask_legacy] = -1
-            return (X_legacy.reshape(-1, X_legacy.shape[-1]), idx_legacy,
-                    d["y"], d["anchors"], d["nodes"])
-        nodes = d["node_values"][d["node_codes"]].astype(object)
-        return d["values"], d["idx"], d["y"], d["anchors"], nodes
-
-    # Load + validate every snapshot once.
-    cols = _columns()
-    snapshots = [_load_snapshot(i, type_dataset, suffix, features_dir) for i in range(T)]
-
-    first_anchor = K - 1 if task == "nowcast" else K
-    valid_anchors = list(range(first_anchor, T))
-
-    # Windows are built (and cached) DEDUPLICATED: `values` holds each present
-    # (snapshot, node) feature row once, `idx[sample, step]` points into it (-1 = node
-    # absent at that step). Adjacent anchors share K-1 snapshots, so the old per-window
-    # X dump wrote each row up to K times — ~K x the disk (zlib can't fold duplicates
-    # that far apart in the stream) and K x the .loc lookups, for no extra information.
-    row_cache = {}  # (snapshot index, node) -> row index into values
-    values_rows = []
-    idx_rows, y_rows, anchor_rows, node_rows = [], [], [], []
-    for a in valid_anchors:
-        anchor_df = snapshots[a]
-        for node in anchor_df.index:
-            win_idx = np.full(K, -1, dtype=np.int32)
-            for step in range(K):
-                si = _snapshot_index(a, step, K, task)
-                snap = snapshots[si]
-                if node in snap.index:
-                    r = row_cache.get((si, node))
-                    if r is None:
-                        r = len(values_rows)
-                        values_rows.append(
-                            snap.loc[node, cols].to_numpy(dtype=np.float32))
-                        row_cache[(si, node)] = r
-                    win_idx[step] = r
-            idx_rows.append(win_idx)
-            y_rows.append(float(anchor_df.loc[node, "is_laundering"]))
-            anchor_rows.append(a)
-            node_rows.append(node)
-
-    # Free each source as soon as it is converted: snapshots hold several GB of frames at
-    # AMLWorld scale, and values_rows/idx_rows are second copies of their arrays. The dedup
-    # layout keeps the build's peak well below the old ~2x-the-final-X: values is ~1/K of X.
-    del snapshots, row_cache
-    values = np.asarray(values_rows, dtype=np.float32).reshape(-1, len(cols))
-    del values_rows
-    idx = np.asarray(idx_rows, dtype=np.int32).reshape(-1, K)
-    del idx_rows
-    y = np.asarray(y_rows, dtype=np.float32)
-    anchors = np.asarray(anchor_rows, dtype=int)
-    nodes = np.asarray(node_rows, dtype=object)
-
-    # Scrub the deduplicated rows before expansion — same result as scrubbing X, once per
-    # unique row instead of once per window copy.
-    values = np.nan_to_num(values, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
-
-    if use_cache:
-        os.makedirs(cache_dir, exist_ok=True)
-        # Compressed dedup cache: values + int32 idx (mask is derived as idx >= 0, node ids
-        # factorised to codes + uniques). Write to a per-process temp file then os.replace()
-        # into place: the fan-out baseline tasks (one per model, e.g. XGBoost and the MLP)
-        # may rebuild the same combo concurrently, and an atomic replace guarantees a reader
-        # sees either no file or a complete one — never a half-written .npz. Passing a file
-        # object stops np.savez_compressed from appending its own ".npz" to the temp name.
-        node_values, node_codes = np.unique(nodes.astype(str), return_inverse=True)
-        tmp_path = f"{cache_path}.{os.getpid()}.tmp"
-        with open(tmp_path, "wb") as fh:
-            np.savez_compressed(fh, values=values, idx=idx, y=y, anchors=anchors,
-                                node_codes=node_codes.astype(np.int32),
-                                node_values=node_values)
-        os.replace(tmp_path, cache_path)
-
-    return values, idx, y, anchors, nodes
+def has_history(idx):
+    """bool [N]: True where the window has at least one present step (some feature row among the
+    K it points at). False = a cold-start row — a forecast node whose previous K snapshots hold no
+    row of it (nowcast rows always have one: the anchor's own)."""
+    return (idx >= 0).any(axis=1)
 
 
 def build_sequence_dataset(*args, **kwargs):
@@ -351,7 +307,12 @@ def temporal_split(anchors, y, n_test_anchors=1, n_val_anchors=1, dataset_label=
     """Temporal holdout by anchor index: sort the unique valid anchors ascending,
     last n_test_anchors -> test, the n_val_anchors before -> val, the rest -> train.
     Each sample is mapped to its band by its anchor. Enforces the §3 guards:
-    enough unique anchors, and >=1 positive in each of the val and test bands."""
+    enough unique anchors, and >=1 positive in each of the val and test bands.
+
+    The rows are final: windows_from_store keeps every tile-active node (cold starts included) and
+    callers do not filter them afterwards, so the guards count the very rows that get scored. The
+    last anchors are the same for every K and both tasks (forecast merely lacks the first one), so
+    the test band is identical across K, task and model family."""
     unique = np.array(sorted(set(int(a) for a in anchors)))
     if len(unique) < n_test_anchors + n_val_anchors + 1:
         raise ValueError(

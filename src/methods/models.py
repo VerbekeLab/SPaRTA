@@ -14,10 +14,9 @@ class NeuralNetwork(nn.Module):
             dropout: float = 0.0
             ):
         super().__init__()
-        # dropout defaults to 0.0 so the static-features path (experiment_features.py), which
-        # does not pass it, is bit-identical to before: at 0.0 NO Dropout layer is inserted, so
-        # the module list and its forward RNG stream are exactly the old ones. The baseline MLP
-        # tunes dropout via Optuna, adding a Dropout after each ReLU only when it is > 0.
+        # dropout defaults to 0.0: at 0.0 NO Dropout layer is inserted, so the module list and
+        # its forward RNG stream are the plain Linear/ReLU stack. The baseline MLP tunes dropout
+        # via Optuna, adding a Dropout after each ReLU only when it is > 0.
         #self.flatten = nn.Flatten() # Flattens the 2D image into a 1D array
         self.layer1 = nn.Linear(input_size, hidden_size)
         self.hidden_layers = nn.ModuleList()
@@ -40,116 +39,6 @@ class NeuralNetwork(nn.Module):
         logits = self.linear_relu_stack(x)
         return logits
     
-class CNN(nn.Module):
-    def __init__(
-            self, 
-            num_channels=2, 
-            hidden_channels=8, 
-            num_layers=3,
-            kernel_size=3, 
-            max_pool=False,
-            half_final_layer=True):
-        super().__init__()
-
-        self.conv_layers = nn.ModuleList()
-        for i in range(num_layers):
-            if i == 0:
-                self.conv_layers.append(nn.Conv2d(num_channels, hidden_channels, kernel_size, padding='same'))
-            elif (i == num_layers - 1) and half_final_layer:
-                self.conv_layers.append(nn.Conv2d(hidden_channels, hidden_channels//2, kernel_size, padding='same'))
-            else:
-                self.conv_layers.append(nn.Conv2d(hidden_channels, hidden_channels, kernel_size, padding='same'))
-
-        self.pool = nn.MaxPool2d(2, 1) if max_pool else nn.Identity()
-
-        if max_pool:
-            if half_final_layer:
-                self.fc = nn.Linear(hidden_channels//2 * 2 * 2, 1)
-            else:
-                self.fc = nn.Linear(hidden_channels * 2 * 2, 1)
-
-        else:
-            if half_final_layer:
-                self.fc = nn.Linear(hidden_channels//2 * 3 * 3, 1)
-            else:
-                self.fc = nn.Linear(hidden_channels * 3 * 3, 1)
-
-    def forward(self, x):
-        for conv in self.conv_layers:
-            x = F.relu(conv(x))
-        x = self.pool(x)
-        x = torch.flatten(x, 1) # flatten all dimensions except batch
-        x = self.fc(x)
-        return x.squeeze()
-    
-class CNN_time(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.conv1 = nn.Conv2d(1, 8, 3, padding=1) 
-        self.conv2 = nn.Conv2d(8, 16, 3)
-        self.fc = nn.Linear(16 * 6 * 5, 1)
-        self.pool = nn.MaxPool2d(2, 1)
-
-    def forward(self, x):
-        x = self.pool(F.relu(self.conv1(x)))
-        x = self.pool(F.relu(self.conv2(x)))
-        x = torch.flatten(x, 1) # flatten all dimensions except batch
-        x = self.fc(x)
-        return x.squeeze()
-    
-class CNN_visual_VGG16(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.conv1 = nn.Conv2d(3, 64, 3, padding='same')
-        self.conv2 = nn.Conv2d(64, 64, 3, padding='same')
-        self.conv3 = nn.Conv2d(64, 128, 3, padding='same')
-        self.conv4 = nn.Conv2d(128, 128, 3, padding='same')
-        self.conv5 = nn.Conv2d(128, 256, 3, padding='same')
-        self.conv6 = nn.Conv2d(256, 256, 3, padding='same')
-        self.conv7 = nn.Conv2d(256, 256, 3, padding='same')
-        self.conv8 = nn.Conv2d(256, 512, 3, padding='same')
-        self.conv9 = nn.Conv2d(512, 512, 3, padding='same')
-        self.conv10 = nn.Conv2d(512, 512, 3, padding='same')
-        self.conv11 = nn.Conv2d(512, 512, 3, padding='same')
-        self.conv12 = nn.Conv2d(512, 512, 3, padding='same')
-        self.conv13 = nn.Conv2d(512, 512, 3, padding='same')
-        self.pool = nn.MaxPool2d(2, 2)
-        self.fc1 = nn.Linear(512 * 7 * 7, 2048)
-        self.fc2 = nn.Linear(2048, 2048)
-        self.fc3 = nn.Linear(2048, 1)
-
-    def forward(self, x):
-        x = F.relu(self.conv1(x))
-        x = F.relu(self.conv2(x))
-        x = self.pool(x)
-
-        x = F.relu(self.conv3(x))
-        x = F.relu(self.conv4(x))
-        x = self.pool(x)
-
-        x = F.relu(self.conv5(x))
-        x = F.relu(self.conv6(x))
-        x = F.relu(self.conv7(x))
-        x = self.pool(x)
-
-        x = F.relu(self.conv8(x))
-        x = F.relu(self.conv9(x))
-        x = F.relu(self.conv10(x))
-        x = self.pool(x)
-
-        x = F.relu(self.conv11(x))
-        x = F.relu(self.conv12(x))
-        x = F.relu(self.conv13(x))
-        x = self.pool(x)
-
-        x = torch.flatten(x, 1) # flatten all dimensions except batch
-        
-        x = F.relu(self.fc1(x))
-        x = F.relu(self.fc2(x))
-        x = self.fc3(x)
-
-        return x.squeeze()
-
 # --- Time-series models (SPaRTA snapshots) --------------------------------
 class PositionalEncoding(nn.Module):
     def __init__(self, d_model, max_len=512):
@@ -175,7 +64,9 @@ class LSTMClassifier(nn.Module):
 
     def forward(self, x, mask):                  # x:(B,T,F)  mask:(B,T) bool
         out, _ = self.lstm(x)                     # (B,T,H); padded steps fed as zeros
-        last = mask.float().cumsum(1).argmax(1)   # index of the last valid (True) step
+        # index of the last valid (True) step; an all-masked window (cold start: no snapshot in
+        # the history) reads step 0, i.e. the response to an all-zero input -- finite, constant
+        last = mask.float().cumsum(1).argmax(1) * mask.any(1)
         idx = last.view(-1, 1, 1).expand(-1, 1, out.size(-1))
         h = out.gather(1, idx).squeeze(1)         # (B,H) hidden state at last valid step
         return self.head(self.drop(h)).squeeze(-1)
@@ -200,7 +91,12 @@ class TransformerClassifier(nn.Module):
 
     def forward(self, x, mask):                       # mask:(B,T) True = valid
         h = self.pe(self.proj(x))
-        h = self.encoder(h, src_key_padding_mask=~mask)   # True = ignore this position
+        # An all-masked window (cold start) would have every key ignored, and softmax over
+        # nothing is NaN (eval fast path). Such rows attend over all their (zero-input) steps
+        # instead -- finite -- and the pooling below still uses the true mask, so they pool to
+        # zero and score the head bias. Rows with any valid step keep exactly ~mask.
+        pad = ~mask & mask.any(1, keepdim=True)           # True = ignore this position
+        h = self.encoder(h, src_key_padding_mask=pad)
         m = mask.float().unsqueeze(-1)
         h = (h * m).sum(1) / m.sum(1).clamp(min=1)        # mean-pool over valid tokens
         return self.head(self.drop(h)).squeeze(-1)
@@ -238,7 +134,8 @@ class CNNSequenceClassifier(nn.Module):
     `body` is an LSTMClassifier / TransformerClassifier built with n_features=emb_dim, so the
     padding/masking behaviour (last valid step for the LSTM, masked mean-pool for the
     Transformer) is exactly that of the flat models. Only VALID frames go through the CNN;
-    padded steps get an all-zero embedding, mirroring the zero input the flat models see."""
+    padded steps get an all-zero embedding, mirroring the zero input the flat models see, so an
+    all-masked window (cold start) is the all-zero sequence and scores like the flat models'."""
     def __init__(self, encoder, body, emb_dim):
         super().__init__()
         self.encoder = encoder
@@ -248,7 +145,8 @@ class CNNSequenceClassifier(nn.Module):
     def forward(self, x, mask):                  # x:(B,T,F)  mask:(B,T) bool
         B, T, _ = x.shape
         z = x.new_zeros(B, T, self.emb_dim)
-        z[mask] = self.encoder(x[mask])
+        if mask.any():                           # a batch of only cold-start windows has no frame
+            z[mask] = self.encoder(x[mask])
         return self.body(z, mask)
 
 

@@ -2,14 +2,15 @@
 # `_o1`) result with its order-2 counterpart, cell by cell, and reports the gain of the second
 # hop:  d = metric(order 2) - metric(order 1)   (positive = the 2-hop features help).
 #
-# Pairing key: (dataset, base tag, K, task, model, split) — the same cell trained on the same
-# rows (same graph, same node set, same temporal split; the static runs are aligned to a common
-# split in experiment_features.data_prep_features). A model with only one of the two orders is
+# Pairing key: (dataset, base tag, K, task, model, view, split) — the same cell trained on the same
+# rows (same graph, same node set, same tile rows and labels, same temporal split; model and view are
+# the summary.csv display names, see collect_results.py). A model with only one of the two orders is
 # listed as unpaired, not silently dropped. GraphSAGE and the CNN-based models have no first-order
 # counterpart and so show up as unpaired by design.
 #
 # Writes (results/experiments/):
 #   order_comparison.csv            one row per paired cell: AUC-PR / AUC-ROC for both orders + d
+#                                   (+ each order's PREVALENCE and N_TEST: they must agree in a valid pair)
 #   order_comparison_bootstrap.csv  only with --bootstrap B: paired bootstrap of d(AUC-PR) over the
 #                                   shared test rows (needs results/predictions/*.parquet)
 #
@@ -34,27 +35,25 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import average_precision_score
 
-from scripts.collect_results import EXP_DIR, collect
+from scripts.collect_results import EXP_DIR, collect, display_model
 from scripts.extra_metrics import describe
 from src.methods import evaluation
 
 SUMMARY_PATH = os.path.join(EXP_DIR, "summary.csv")
 OUT_PATH = os.path.join(EXP_DIR, "order_comparison.csv")
 BOOT_PATH = os.path.join(EXP_DIR, "order_comparison_bootstrap.csv")
-KEYS = ["dataset", "base_tag", "K", "task", "model", "split"]
+KEYS = ["dataset", "base_tag", "K", "task", "model", "view", "split"]
 _ORDER_TAG = re.compile(r"_o\d+$")
 
 
 def base_tag(run_tag):
-    """'d1_echo3_o1' -> 'd1_echo3'; 'static_o1' -> 'static'; order-2 tags pass through."""
+    """'d1_echo3_o1' -> 'd1_echo3'; order-2 tags pass through."""
     return _ORDER_TAG.sub("", run_tag)
 
 
 def _keyed(df):
     d = df.copy()
     d["base_tag"] = d["run_tag"].map(base_tag)
-    d["K"] = d["K"].fillna(-1).astype(int)             # static rows carry no K / task
-    d["task"] = d["task"].fillna("static")
     return d
 
 
@@ -67,11 +66,11 @@ def paired_table(summary):
     both["dAUC_PR"] = both["AUC_PR_o2"] - both["AUC_PR_o1"]
     both["dAUC_ROC"] = both["AUC_ROC_o2"] - both["AUC_ROC_o1"]
     keep = KEYS + ["AUC_PR_o2", "AUC_PR_o1", "dAUC_PR", "AUC_ROC_o2", "AUC_ROC_o1", "dAUC_ROC",
-                   "PREVALENCE_o2", "PREVALENCE_o1"]
-    both = both[keep].sort_values(["dataset", "base_tag", "task", "K", "model"]).reset_index(drop=True)
+                   "PREVALENCE_o2", "PREVALENCE_o1", "N_TEST_o2", "N_TEST_o1"]
+    both = both[keep].sort_values(["dataset", "base_tag", "task", "K", "model", "view"]).reset_index(drop=True)
     lone = pairs[pairs["_merge"] != "both"]
     unpaired = (lone.assign(only_in=lone["_merge"].map({"left_only": "order 2", "right_only": "order 1"}))
-                    [["dataset", "base_tag", "K", "task", "model", "only_in"]]
+                    [["dataset", "base_tag", "K", "task", "model", "view", "only_in"]]
                     .sort_values(["only_in", "dataset", "model", "base_tag", "task", "K"]).reset_index(drop=True))
     return both, unpaired
 
@@ -80,7 +79,7 @@ def print_summary(paired, unpaired):
     if paired.empty:
         print("No cell has both an order-2 and an order-1 result yet.")
     else:
-        g = paired.groupby(["dataset", "model"])
+        g = paired.groupby(["dataset", "model", "view"])
         agg = pd.DataFrame({
             "cells": g.size(),
             "mean_dPR": g["dAUC_PR"].mean(),
@@ -94,7 +93,7 @@ def print_summary(paired, unpaired):
         print(f"\nOverall: {len(paired)} paired cells | mean dAUC-PR = {paired['dAUC_PR'].mean():+.4f} | "
               f"2-hop better in {100 * (paired['dAUC_PR'] > 0).mean():.0f}% of cells")
     if len(unpaired):
-        only = unpaired.groupby(["only_in", "model"]).size()
+        only = unpaired.groupby(["only_in", "model", "view"]).size()
         print("\nUnpaired (present in one order only):")
         print(only.to_string())
 
@@ -102,8 +101,7 @@ def print_summary(paired, unpaired):
 # ------------------------------------------------------------------------------ paired bootstrap
 def _order2_name(order1_base):
     """Predictions basename of the order-2 twin of an order-1 file (the `_o1` infix removed)."""
-    return order1_base.replace("_o1_K", "_K", 1) if "_o1_K" in order1_base \
-        else order1_base.replace("_o1_features", "_features", 1)
+    return order1_base.replace("_o1_K", "_K", 1)
 
 
 def _row_keys(df):
@@ -119,7 +117,7 @@ def bootstrap_cells(n_boot, only=None, seed=1997):
         info = describe(base)
         if info is None or info[5] != 1:
             continue
-        dataset, tag, K, task, prefix, _ = info
+        dataset, tag, K, task, view, _ = info
         if only and dataset not in only:
             continue
         path2 = os.path.join(evaluation.PRED_DIR, _order2_name(base))
@@ -148,8 +146,8 @@ def bootstrap_cells(n_boot, only=None, seed=1997):
                 ix = rng.integers(0, len(y2), len(y2))
                 diffs[b] = average_precision_score(y2[ix], a2[ix]) - average_precision_score(y2[ix], a1[ix])
             lo, hi = np.percentile(diffs, [2.5, 97.5])
-            rows.append(dict(dataset=dataset, base_tag=base_tag(tag), K=-1 if K is None else K,
-                             task="static" if task is None else task, model=prefix + model,
+            rows.append(dict(dataset=dataset, base_tag=base_tag(tag), K=K, task=task,
+                             model=display_model(model), view=view,
                              n_test=len(y2), n_pos=int(y2.sum()), AP_o2=ap2, AP_o1=ap1,
                              dAP=ap2 - ap1, ci_lo=lo, ci_hi=hi,
                              p_2hop_not_better=float((diffs <= 0).mean())))
@@ -167,8 +165,8 @@ if __name__ == "__main__":
         summary = pd.read_csv(SUMMARY_PATH)
     else:
         summary, _ = collect()
-    if "neighbourhood_order" not in summary.columns:
-        raise SystemExit(f"{SUMMARY_PATH} predates the first-order baseline: rerun scripts/collect_results.py")
+    if not {"neighbourhood_order", "view", "N_TEST"} <= set(summary.columns):
+        raise SystemExit(f"{SUMMARY_PATH} predates the view / N_TEST columns: rerun scripts/collect_results.py")
 
     paired, unpaired = paired_table(summary)
     os.makedirs(EXP_DIR, exist_ok=True)

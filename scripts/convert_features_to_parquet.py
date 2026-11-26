@@ -1,8 +1,7 @@
 """Convert already-extracted feature/label CSVs to zstd Parquet in place.
 
 measure_calculation.py now writes results/features/ tables as Parquet, and all
-readers (sequence_data, experiment_features, experiment_CNN, feature_data)
-prefer <stem>.parquet with a legacy <stem>.csv fallback. This script migrates
+readers (sequence_data, window_store) prefer <stem>.parquet with a legacy <stem>.csv fallback. This script migrates
 feature sets extracted *before* the switch — typically ~5-10x smaller on disk —
 so long dynamic sweeps don't have to be recomputed to free VSC quota.
 

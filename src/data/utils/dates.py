@@ -1,4 +1,3 @@
-import numpy as np
 import pandas as pd
 
 def get_time_delta(step, time_type):
@@ -35,9 +34,8 @@ def define_dates(transaction_dates, time_step=1, time_width=1, time_type='days')
     start_dates, end_dates = start_end_dates(start_date, end_date, delta_t, width_t)
     return start_dates, end_dates
 
-def exponential_time_decay(time_stamp, end_date, days_echo=3):
-    gamma = -np.log(0.01)/days_echo
-    delta_t = np.datetime64(end_date) - np.datetime64(time_stamp)
-    delta_t_days = delta_t.astype('timedelta64[s]').astype(int) / (3600*24)
-    decay = np.exp(-gamma * delta_t_days)
-    return decay
+def tile_bounds(end_date, time_step, time_type):
+    # The anchor's own step interval [end - step, end), half-open like the feature windows
+    # (start <= ts < end). Rows AND labels of snapshot i come from this tile alone; the
+    # features stay on the (echo / width) window, which must contain it.
+    return end_date - get_time_delta(time_step, time_type), end_date

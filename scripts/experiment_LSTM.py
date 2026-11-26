@@ -22,7 +22,7 @@ from src.utils.setup import (load_config, resolve_dataset, resolve_timing,
                              resolve_ts_cache_dir,
                              resolve_window_store_dir, require_prebuilt_windows,
                              resolve_rescore)
-from src.data.sequence_data import (build_sequence_windows, temporal_split,
+from src.data.sequence_data import (build_sequence_windows, temporal_split, has_history,
                                      fit_scaler_compact, apply_scaler_compact)
 from src.methods.models import LSTMClassifier, TransformerClassifier
 from src.methods.sequence_training import (gather_windows, predict, train_model,
@@ -63,7 +63,7 @@ if __name__ == "__main__":
 
     # resolve_timing/resolve_sequence apply SPARTA_* env overrides so one Slurm array task
     # picks its (timing, K, task) combo without editing the YAML; `tag` namespaces this
-    # combo's features dir, .npz cache, and every output file so a sweep's combos coexist.
+    # combo's features dir, window store, and every output file so a sweep's combos coexist.
     net_cfg = resolve_timing(data_config, dataset)
     echo = net_cfg["echo"]
     tag = run_tag(net_cfg)
@@ -117,13 +117,12 @@ if __name__ == "__main__":
     rescore = resolve_rescore()
 
     # --- Build the windowed dataset (T derived from the dataset's snapshot grid).
-    # features_dir + cache_dir are namespaced by `tag` so each timing combo reads its own
-    # snapshots and writes its own .npz (the tag encodes width/days_echo — the field the
-    # old cache key omitted — so a same-T combo can no longer hit a stale cache).
-    # resolve_ts_cache_dir sends the cache to $VSC_SCRATCH on the cluster, or disables
-    # it under SPARTA_TS_CACHE=off. store_dir is the Stage-1.5 prebuilt window store
-    # (slurm/build_windows.slurm), tried before both of those — it is why this GPU job can
-    # start training seconds after allocation instead of re-assembling windows for ~40 min.
+    # features_dir is namespaced by `tag` so each timing combo reads its own snapshots.
+    # store_dir is the Stage-1.5 prebuilt window store (slurm/build_windows.slurm) the windows
+    # are derived from — it is why this GPU job can start training seconds after allocation
+    # instead of re-assembling windows for ~40 min. Rows are the anchor's tile-active accounts
+    # and the label is the tile label, so they are the same for nowcast and forecast; a window
+    # whose K steps are all absent (cold start) is kept. (cache_dir is obsolete, ignored.)
     values, idx, y, anchors, nodes = build_sequence_windows(
         dataset, type_dataset, echo, K, task,
         features_dir=os.path.join(ts_cfg.get("data_directory", "results/features"), tag),
@@ -145,11 +144,9 @@ if __name__ == "__main__":
     values = apply_scaler_compact(values, mu, sd)
     n_features = values.shape[1]
 
-    # Drop all-masked rows per band (forecast no-history rows; nowcast anchor is
-    # always valid, so this is a no-op there). mask is just idx >= 0 here.
-    def _band(band):
-        return band[(idx[band] >= 0).any(1)]
-    train_idx, val_idx, test_idx = _band(train_idx), _band(val_idx), _band(test_idx)
+    # No row filter: all-masked windows (cold start, mask = idx >= 0) stay in every band, so the
+    # test rows are the same for nowcast and forecast. The models score them finitely
+    # (see src/methods/models.py), and has_history flags them in the saved predictions.
 
     # ONE shared feature block on the device, plus a small int32 index per band (torch indexes
     # fine with int32, so the index stays half the size of an int64 one). Windows are gathered
@@ -165,6 +162,7 @@ if __name__ == "__main__":
     test_bands = (to_idx(test_idx), to_y(test_idx))
     y_test = y[test_idx]
     test_anchors, test_nodes = np.asarray(anchors)[test_idx], np.asarray(nodes)[test_idx]
+    test_history = has_history(idx[test_idx])
     del idx
 
     # Empirical pos_weight (neg/pos) on the train band — used for the bce loss.
@@ -175,6 +173,7 @@ if __name__ == "__main__":
     print(f"values[{n_values:,}, {n_features}] + idx{tuple(idx_shape)} on {device} "
           f"(dense windows would be {idx_shape[0] * idx_shape[1] * n_features * 4 / 1e9:.1f} GB) "
           f"| train {len(train_idx)} val {len(val_idx)} test {len(test_idx)} "
+          f"(cold-start test rows {int((~test_history).sum())}) "
           f"| task={task} K={K} echo={echo}")
 
     os.makedirs("results/tuning", exist_ok=True)
@@ -251,7 +250,8 @@ if __name__ == "__main__":
         if not scores:
             raise SystemExit("[rescore] nothing scored: no checkpoint found for the selected models")
         evaluation.compare_to_metrics(f"results/experiments/{stem}_timeseries*.txt", scores, y_test)
-        evaluation.save_predictions(pred_path, scores, y_test, test_anchors, test_nodes)
+        evaluation.save_predictions(pred_path, scores, y_test, test_anchors, test_nodes,
+                                    has_history=test_history)
         print(f"Wrote predictions -> {pred_path}")
         sys.exit(0)
 
@@ -264,7 +264,8 @@ if __name__ == "__main__":
 
     metrics_path = f"results/experiments/{stem}_timeseries{model_suffix}.txt"
     evaluation.write_metrics(metrics_path, scores, y_test)
-    evaluation.save_predictions(pred_path, scores, y_test, test_anchors, test_nodes)
+    evaluation.save_predictions(pred_path, scores, y_test, test_anchors, test_nodes,
+                                has_history=test_history)
     # Curve PNGs disabled: they only compare the models within this run (not across all
     # experiments) and the per-combo figures add up on VSC storage. The curves can be re-plotted
     # offline from results/predictions/ (NOT from the .txt arrays, which numpy truncates with "...").

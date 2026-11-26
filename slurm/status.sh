@@ -6,8 +6,9 @@
 #   bash slurm/status.sh AMLSim Tide     # subset
 # and paste the whole output back.
 #
-# Sections: 1 code state | 2 queue + job outcomes | 3 log errors | 4 feature extraction
-#           5 window stores | 6 training audit (missing_runs.sh) | 7 results headline | 8 disk
+# Sections: 1 code state | 2 queue + job outcomes | 3 log errors | 4 features + label marker
+#           5 window stores | 6 training audit (missing_runs.sh) | 7 results headline
+#           8 test-set audit (scripts/audit_test_sets.py) | 9 disk
 
 cd "$(dirname "$0")/.." || exit 1
 source slurm/sweep_common.sh
@@ -23,7 +24,9 @@ datasets=("$@")
 
 hdr() { printf '\n==================== %s ====================\n' "$1"; }
 
-# type_dataset (filename prefix) and expected snapshot count T per dataset.
+# type_dataset (filename prefix) and expected snapshot count T per dataset. T = number of grid
+# end dates = floor(span / time_step), the same for all four timing combos of a dataset; the last
+# test anchor is T-1 (AMLWorld 38, AMLSim 198, Tide 180 — scripts/audit_test_sets.py EXPECTED).
 type_of() { awk -v ds="$1" '$0 ~ "^"ds":" {f=1; next} f && /^[A-Za-z]/ {f=0}
             f && $1=="type_dataset:" {print $2; exit}' config/data/config.yaml | tr -d "'\""; }
 expected_T() { case $1 in AMLWorld) echo 39 ;; AMLSim) echo 199 ;; Tide) echo 181 ;; *) echo ? ;; esac; }
@@ -65,17 +68,19 @@ if [ -d slurm/logs ]; then
     done
 fi
 
-hdr "4. FEATURE EXTRACTION  (dynamic tables on disk vs expected snapshots)"
+hdr "4. FEATURES + LABEL MARKER  (dynamic tables on disk vs expected snapshots; tile-label stamp)"
+echo "(marker 'tile' = results/features/<tag>/label_definition.json says anchor-tile-v1; anything else"
+echo " needs slurm/relabel.slurm before build_windows.slurm will accept the tag)"
 for ds in "${datasets[@]}"; do
     SPARTA_DATASET=$ds; type=$(type_of "$ds"); T=$(expected_T "$ds")
     echo "$ds (prefix ${type}_, expected T~$T):"
-    n_static=$(ls results/features/ 2>/dev/null | grep -cE "^${type}${ORDER_SUFFIX}_static_features\.(parquet|csv)$")
-    echo "  static features present: $([ "$n_static" -gt 0 ] && echo yes || echo NO)"
     for ((t = 0; t < N_TIMING; t++)); do
         tag="$(_grid TIMING_LABELS "$t")${ORDER_SUFFIX}"
         nf=$(ls "results/features/$tag" 2>/dev/null | grep -E "^${type}_dynamic_[0-9]+_features" | sed -E 's/\.(parquet|csv)$//' | sort -u | wc -l)
         nl=$(ls "results/features/$tag" 2>/dev/null | grep -E "^${type}_dynamic_[0-9]+_labels"   | sed -E 's/\.(parquet|csv)$//' | sort -u | wc -l)
-        printf '  %-10s features %4s / labels %4s  of ~%s\n' "$tag" "$nf" "$nl" "$T"
+        marker="results/features/$tag/label_definition.json"
+        if [ -f "$marker" ] && grep -q '"anchor-tile-v1"' "$marker"; then lab=tile; else lab="OLD/none (run relabel)"; fi
+        printf '  %-10s features %4s / labels %4s  of ~%s   marker: %s\n' "$tag" "$nf" "$nl" "$T" "$lab"
     done
 done
 
@@ -91,7 +96,7 @@ for ds in "${datasets[@]}"; do
         tag="$(_grid TIMING_LABELS "$t")${ORDER_SUFFIX}"
         meta=$(ls "$root/$tag"/*_meta.json 2>/dev/null | head -1)
         if [ -n "$meta" ]; then
-            printf '  %-8s %-10s OK   %s\n' "$ds" "$tag" "$(python -c "import json,sys;m=json.load(open('$meta'));print('T=%s rows=%s nodes=%s'%(m['T'],m['n_rows'],m['n_nodes']))" 2>/dev/null)"
+            printf '  %-8s %-10s OK   %s\n' "$ds" "$tag" "$(python -c "import json;m=json.load(open('$meta'));print('T=%s rows=%s active=%s nodes=%s v%s %s'%(m['T'],m['n_rows'],m.get('n_active','?'),m['n_nodes'],m.get('format_version','?'),m.get('label_def','NO label_def (old store: rebuild)')))" 2>/dev/null)"
         else
             printf '  %-8s %-10s MISSING\n' "$ds" "$tag"
         fi
@@ -103,7 +108,7 @@ bash slurm/missing_runs.sh "${datasets[@]}" 2>&1 | head -120
 
 hdr "7. RESULTS HEADLINE  (results/experiments/summary.csv, rebuilt now)"
 python scripts/collect_results.py 2>&1 | head -4
-python - <<'PY'
+CELLS_PER_TASK=$((N_TIMING * N_K)) python - <<'PY'
 import os
 import pandas as pd
 p = "results/experiments/summary.csv"
@@ -113,31 +118,32 @@ d = pd.read_csv(p)
 if d.empty:
     raise SystemExit("summary.csv is empty")
 pd.set_option("display.width", 200)
-# Only the neighbourhood order this status run is about (SPARTA_ORDER, default 2); the column is
-# absent from a summary.csv written before the first-order baseline existed (= all order 2).
+# Only the neighbourhood order this status run is about (SPARTA_ORDER, default 2).
 order = int(os.environ.get("SPARTA_ORDER", "2"))
-d = d[d.get("neighbourhood_order", 2) == order]
+d = d[d["neighbourhood_order"] == order]
 print(f"(neighbourhood order {order}: {len(d)} rows)")
-dyn = d[d.task.notna()].copy()     # static rows (any order) carry no task / K
-print("\ncells with results (dataset x model x task; 12 per task = complete, 24 per model):")
-if len(dyn):
-    c = (dyn.groupby(["dataset", "model", "task"]).size().unstack("task").fillna(0).astype(int))
-    print(c.to_string())
-    print("\nAUC-PR on the test band: best / median over cells (dynamic models):")
-    g = dyn.groupby(["dataset", "model", "task"]).AUC_PR
-    print(pd.DataFrame({"best": g.max(), "median": g.median(), "worst": g.min()}).round(3).to_string())
-    print("\nbest cell per dataset x task:")
-    idx = dyn.dropna(subset=["AUC_PR"]).groupby(["dataset", "task"]).AUC_PR.idxmax()
-    best = dyn.loc[idx, ["dataset", "task", "model", "run_tag", "K", "AUC_PR", "AUC_ROC"]].copy()
-    best["K"] = best["K"].astype(int)
-    print(best.round(3).to_string(index=False))
-st = d[d.task.isna()]
-if len(st):
-    print("\nstatic models (test AUC-PR / AUC-ROC):")
-    print(st[["dataset", "model", "AUC_PR", "AUC_ROC"]].round(3).to_string(index=False))
+n = int(os.environ["CELLS_PER_TASK"])      # timing combos x K values = cells per (model, view, task)
+print(f"\ncells with results per (dataset, model, view) and task ({n} = complete):")
+c = d.groupby(["dataset", "model", "view", "task"]).size().unstack("task").fillna(0).astype(int)
+print(c.to_string())
+print("\ntest set per dataset (identical for every model; COLD_SHARE = rows without history):")
+t = d.groupby("dataset").agg(N_TEST=("N_TEST", "max"), N_POS=("N_POS", "max"),
+                             PREVALENCE=("PREVALENCE", "mean"), COLD_SHARE_min=("COLD_SHARE", "min"),
+                             COLD_SHARE_max=("COLD_SHARE", "max"))
+print(t.round(4).to_string())
+print("\nAUC-PR on the test band: best / median / worst over cells:")
+g = d.groupby(["dataset", "model", "view", "task"]).AUC_PR
+print(pd.DataFrame({"best": g.max(), "median": g.median(), "worst": g.min()}).round(3).to_string())
+print("\nbest cell per dataset x task:")
+idx = d.dropna(subset=["AUC_PR"]).groupby(["dataset", "task"]).AUC_PR.idxmax()
+print(d.loc[idx, ["dataset", "task", "model", "view", "run_tag", "K", "AUC_PR", "AUC_ROC"]]
+      .round(3).to_string(index=False))
 PY
 
-hdr "8. DISK / QUOTA"
+hdr "8. TEST-SET AUDIT  (scripts/audit_test_sets.py — identical test rows across every prediction file)"
+python scripts/audit_test_sets.py 2>&1 | head -60
+
+hdr "9. DISK / QUOTA"
 command -v myquota >/dev/null 2>&1 && myquota 2>&1 | head -12
 du -sh results 2>/dev/null
 [ -n "${VSC_SCRATCH:-}" ] && du -sh "$VSC_SCRATCH/SPaRTA" 2>/dev/null

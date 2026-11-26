@@ -8,6 +8,9 @@
 # SPARTA_BASELINE_VIEW=local runs the same three models as a LOCAL view: the SAME rows and
 # temporal split as the window cell, but only the final window step's 90 features (snapshot
 # a-1 for forecast) instead of all K. A per-cell ablation of "K snapshots vs the last one".
+# Rows are the tile-active (node, anchor) pairs and nothing is filtered afterwards, so every
+# view, task, K and model family is scored on the same test rows. A forecast row whose node is
+# absent from the last step (or from all K) just reads as an all-zero snapshot (window).
 # Nowcast is excluded: its window baseline already reads only the anchor step, so a local
 # nowcast run would reproduce it bit-for-bit. Outputs go to their own *_local stem and
 # local_* Optuna studies, so they never resume or overwrite the window baseline's.
@@ -28,10 +31,9 @@ from sklearn.metrics import average_precision_score
 from src.utils.setup import (load_config, resolve_dataset, resolve_timing,
                              resolve_sequence, run_tag, suggest_param,
                              resolve_storage, make_pruner, optimize_study,
-                             resolve_ts_cache_dir,
                              resolve_window_store_dir, require_prebuilt_windows,
                              resolve_rescore)
-from src.data.sequence_data import build_sequence_windows, temporal_split
+from src.data.sequence_data import build_sequence_windows, temporal_split, has_history
 from src.methods import evaluation
 
 SEED = 1997
@@ -238,7 +240,10 @@ def _xgb_arrays(values, band_idx, K, task, local=False):
     single-snapshot ablation (SPARTA_BASELINE_VIEW=local), not the window baseline.
 
     `band_idx` is this band's [n, K] slice of idx. Absent steps (-1) read as 0.0, matching
-    _expand_windows. Nowcast gathers ONE column, so it allocates n x 90 instead of the
+    _expand_windows: a cold-start forecast row (node absent from the whole window, or from the
+    last step in the local view) is an all-zero row, not a dropped one. Nowcast rows are never
+    absent at the anchor step (a row is a node active in the anchor's tile). Nowcast gathers
+    ONE column, so it allocates n x 90 instead of the
     n x K x 90 it used to build and immediately throw 1/K'th of away. Forecast still needs a
     real dense 2D matrix (XGBoost's DMatrix, sklearn), but only for this band — the old flow
     built the full-population tensor first and copied each band out of it, roughly doubling
@@ -264,7 +269,7 @@ if __name__ == "__main__":
 
     # resolve_timing/resolve_sequence apply SPARTA_* env overrides so one Slurm array task
     # picks its (timing, K, task) combo without editing the YAML; `tag` namespaces this
-    # combo's features dir, .npz cache, and outputs — and must match experiment_LSTM.py so
+    # combo's features dir, window store, and outputs — and must match experiment_LSTM.py so
     # baselines and sequence models read the SAME windows for the per-combo comparison.
     net_cfg = resolve_timing(data_config, dataset)
     echo = net_cfg["echo"]
@@ -340,16 +345,15 @@ if __name__ == "__main__":
     fixed = (lambda m: stored_best_params(kind, stem, m)) if rescore else (lambda m: None)
 
     # --- Build the SAME windowed dataset the sequence models use (same tag-namespaced
-    # features_dir + cache_dir + store_dir as experiment_LSTM.py). Sources in order: the
-    # prebuilt per-tag window store (Stage 1.5, seconds), this combo's .npz cache, then a full
-    # re-assembly from the feature files. resolve_ts_cache_dir / resolve_window_store_dir both
-    # send their artefacts to $VSC_SCRATCH on the cluster.
+    # features_dir + store_dir as experiment_LSTM.py): the prebuilt per-tag window store
+    # (Stage 1.5, seconds; resolve_window_store_dir sends it to $VSC_SCRATCH on the cluster).
+    # Rows are the (node, anchor) pairs active in the anchor's tile, labelled on that tile,
+    # for nowcast and forecast alike (forecast rows with no history are kept).
     # The baselines need only the raw per-task 2D arrays (no scaling — trees and
     # isolation splits are scale-invariant).
     values, idx, y, anchors, nodes = build_sequence_windows(
         dataset, type_dataset, echo, K, task,
         features_dir=os.path.join(bl_cfg.get("data_directory", "results/features"), tag),
-        cache_dir=resolve_ts_cache_dir(tag),
         store_dir=resolve_window_store_dir(tag),
         require_prebuilt=require_prebuilt_windows(),
         time_step=net_cfg["time_step"], time_width=net_cfg["time_width"],
@@ -359,14 +363,12 @@ if __name__ == "__main__":
         anchors, y, n_test_anchors=n_test_anchors, n_val_anchors=n_val_anchors,
         dataset_label=type_dataset)
 
-    # Drop all-masked rows per band (forecast no-history rows; nowcast anchor is
-    # always valid). Mirrors experiment_LSTM.py so both consume the same node sets.
-    # mask is just idx >= 0 in the compact form, so no dense mask array is needed.
-    # The local view keeps this K-step filter so it scores the SAME rows; a node absent at
-    # a-1 but present earlier in the window reads as an all-zero local snapshot.
-    def _band(band):
-        return band[(idx[band] >= 0).any(1)]
-    train_idx, val_idx, test_idx = _band(train_idx), _band(val_idx), _band(test_idx)
+    # No row filter: cold-start rows (forecast, node absent from the whole K-step window) stay
+    # and read as all-zero feature rows. They enter the MLP's StandardScaler fit and the
+    # IsolationForest fit as zero rows (trees are indifferent). has_history is computed over the
+    # whole K-step window for every view, so COLD_SHARE means the same thing for the local view
+    # (whose single step may be absent while an earlier window step is present) and the window one.
+    test_has_history = has_history(idx[test_idx])
 
     ytr = y[train_idx]
     yval = y[val_idx]
@@ -415,7 +417,8 @@ if __name__ == "__main__":
     pred_path = f"{evaluation.PRED_DIR}/{stem}_{kind}{model_suffix}.parquet"
     if rescore:
         evaluation.compare_to_metrics(f"results/experiments/{stem}_{kind}*.txt", scores, y_test)
-        evaluation.save_predictions(pred_path, scores, y_test, test_anchors, test_nodes)
+        evaluation.save_predictions(pred_path, scores, y_test, test_anchors, test_nodes,
+                                    has_history=test_has_history)
         print(f"Wrote predictions -> {pred_path}")
         sys.exit(0)
 
@@ -427,7 +430,8 @@ if __name__ == "__main__":
 
     metrics_path = f"results/experiments/{stem}_{kind}{model_suffix}.txt"
     evaluation.write_metrics(metrics_path, scores, y_test)
-    evaluation.save_predictions(pred_path, scores, y_test, test_anchors, test_nodes)
+    evaluation.save_predictions(pred_path, scores, y_test, test_anchors, test_nodes,
+                                has_history=test_has_history)
     # Curve PNGs disabled: they only compare the models within this run (not across all
     # experiments) and the per-combo figures add up on VSC storage. The curves can be re-plotted
     # offline from results/predictions/ (NOT from the .txt arrays, which numpy truncates with "...").

@@ -47,7 +47,7 @@ def plot_curves(scores_dict, y_true, title, save_path=None):
 
 def write_metrics(path, scores_dict, y_true):
     """Per-model AUC-PR / AUC-ROC plus the ROC (fpr, tpr) and PR (precision,
-    recall) arrays, in the style of scripts/experiment_features.py result files."""
+    recall) arrays, one 'Model: <name>' block per model."""
     with open(path, 'w') as f:
         for name, s in scores_dict.items():
             aucpr, aucroc = evaluate_scores(y_true, s)
@@ -74,17 +74,23 @@ def write_metrics(path, scores_dict, y_true):
 PRED_DIR = "results/predictions"
 
 
-def save_predictions(path, scores_dict, y_true, anchors=None, nodes=None):
-    """One parquet per metrics dump: y_true, optional anchor/node ids, one `score_<model>`
-    column per model (float64, the same values write_metrics scored). Rows are the test
-    band in the order the models were scored in, so models share rows and can be paired.
-    Written to a temp file and os.replace()d, like feature_io.save_table."""
+def save_predictions(path, scores_dict, y_true, anchors=None, nodes=None, has_history=None):
+    """One parquet per metrics dump: y_true, optional anchor/node ids, optional `has_history`,
+    one `score_<model>` column per model (float64, the same values write_metrics scored). Rows
+    are the test band in the order the models were scored in, so models share rows and can be
+    paired. Written to a temp file and os.replace()d, like feature_io.save_table.
+
+    has_history: bool per row, False for a cold-start row (the node is absent from every step
+    of its K-step window; sequence_data.has_history(idx[test_idx])). Stored as a bool column
+    after `node`. A parquet without it predates the anchor-tile label definition and is stale."""
     df = pd.DataFrame({"y_true": np.asarray(y_true).astype(np.int8)})
     if anchors is not None:
         df["anchor"] = np.asarray(anchors).astype(np.int32)
     if nodes is not None:
         nodes = np.asarray(nodes)
         df["node"] = nodes.astype(str) if nodes.dtype == object else nodes
+    if has_history is not None:
+        df["has_history"] = np.asarray(has_history, dtype=bool).reshape(-1)
     for name, s in scores_dict.items():
         s = np.asarray(s, dtype=np.float64).reshape(-1)
         if len(s) != len(df):
@@ -105,26 +111,15 @@ def load_predictions(path):
 
 
 _AUC_BLOCK = re.compile(r"AUC PR:\s*([0-9.eE+\-]+)\s*\n\s*AUC ROC:\s*([0-9.eE+\-]+)")
-_AUC_BLOCK_ROC_FIRST = re.compile(r"AUC ROC:\s*([0-9.eE+\-]+)\s*\n\s*AUC PR:\s*([0-9.eE+\-]+)")
 
 
 def stored_metrics(txt_glob):
-    """{model: (AUC_PR, AUC_ROC)} read from every metrics dump matching `txt_glob`.
-    Handles write_metrics blocks ('Model: x'); the single-model static dumps have no 'Model:'
-    line (and write AUC ROC first), so they are keyed by their file path instead."""
+    """{model: (AUC_PR, AUC_ROC)} read from every metrics dump matching `txt_glob`
+    (the write_metrics blocks, 'Model: x')."""
     out = {}
     for path in sorted(glob.glob(txt_glob)):
         text = open(path).read()
         blocks = re.split(r"^Model:\s*", text, flags=re.MULTILINE)
-        if len(blocks) == 1:
-            m = _AUC_BLOCK.search(text)
-            if m:
-                out[path] = (float(m.group(1)), float(m.group(2)))
-            else:
-                m = _AUC_BLOCK_ROC_FIRST.search(text)
-                if m:
-                    out[path] = (float(m.group(2)), float(m.group(1)))
-            continue
         for b in blocks[1:]:
             name = b.split("\n", 1)[0].strip()
             m = _AUC_BLOCK.search(b)
@@ -143,8 +138,6 @@ def compare_to_metrics(txt_glob, scores_dict, y_true, tol=1e-4):
     for name, s in scores_dict.items():
         pr, roc = evaluate_scores(y_true, s)
         ref = stored.get(name)
-        if ref is None:   # single-model static dumps are keyed by path: match on the file name
-            ref = next((v for k, v in stored.items() if k.endswith(f"_{name}.txt")), None)
         if ref is None:
             print(f"[rescore] {name}: AUC-PR {pr:.6f} AUC-ROC {roc:.6f} (no stored metrics to compare)")
             ok[name] = None

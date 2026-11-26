@@ -1,5 +1,4 @@
 import matplotlib.pyplot as plt
-import numpy as np
 
 # Okabe-Ito colour-blind-friendly palette, in the project's standard order.
 # Index it directly (OKABE_ITO[i]) to colour series by position, or call
@@ -20,10 +19,3 @@ def set_okabe_ito_cycle(ax=None):
     else:
         ax.set_prop_cycle(cycler)
 
-
-def imshow(img):
-    npimg = img.numpy()
-    plt.imshow(np.transpose(npimg, (1, 2, 0)))
-    plt.xlabel('Time Steps (Days)')
-    plt.ylabel('Density Features')
-    plt.show()

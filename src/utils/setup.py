@@ -1,4 +1,5 @@
 # LOAD MODULES
+import json
 import os
 import time
 from typing import Any, Dict
@@ -33,15 +34,6 @@ def resolve_dataset(data_config: Dict[str, Any]) -> str:
     return os.environ.get("SPARTA_DATASET", data_config['parameters']['dataset'])
 
 
-def resolve_experiment(method_config: Dict[str, Any]) -> str:
-    """
-    Active experiment, with the env var ``SPARTA_EXPERIMENT`` overriding the YAML.
-
-    Falls back to the top-level ``experiment`` key when unset.
-    """
-    return os.environ.get("SPARTA_EXPERIMENT", method_config['experiment'])
-
-
 def _as_bool(value: Any) -> bool:
     """Truthy parse for YAML bools and env strings ('1'/'true'/'yes'/'on')."""
     if isinstance(value, bool):
@@ -52,7 +44,7 @@ def _as_bool(value: Any) -> bool:
 def _env_override(key: str, default: Any, cast):
     """``SPARTA_<KEY>`` env var (if set) overrides ``default``, parsed by ``cast``.
 
-    The same idiom as :func:`resolve_dataset` / :func:`resolve_experiment`, lifted so a
+    The same idiom as :func:`resolve_dataset`, lifted so a
     single Slurm array task can pick a timing / sequence combo without editing the YAML.
     The default (already the right type from PyYAML) is returned untouched when unset.
     """
@@ -70,15 +62,6 @@ def resolve_rescore() -> bool:
     AUC-PR / AUC-ROC are printed next to the ones already on disk as a sanity check.
     """
     return _env_override("rescore", False, _as_bool)
-
-
-def resolve_dynamic(data_config: Dict[str, Any]) -> bool:
-    """``parameters.time_dynamic`` with ``SPARTA_TIME_DYNAMIC`` overriding the YAML.
-
-    Lets one extraction script run both the static (``false``) and dynamic (``true``)
-    passes from the same config.
-    """
-    return _env_override("time_dynamic", data_config['parameters']['time_dynamic'], _as_bool)
 
 
 def resolve_timing(data_config: Dict[str, Any], network: str) -> Dict[str, Any]:
@@ -119,7 +102,7 @@ def resolve_order() -> int:
     1 = the first-order baseline (only the node's OWN in-/out-edges, 20 columns; see
     src/data/feature_schema.py). Env-only on purpose, like the other per-task knobs: a Slurm
     array task picks it with ``SPARTA_ORDER=1 sbatch ...`` and every script that derives a
-    path from :func:`run_tag` / :func:`static_stem` follows it without further edits.
+    path from :func:`run_tag` follows it without further edits.
     """
     raw = os.environ.get("SPARTA_ORDER", "").strip()
     order = int(raw) if raw else 2
@@ -135,21 +118,13 @@ def order_suffix(order: int | None = None) -> str:
     return "" if order == 2 else f"_o{order}"
 
 
-def static_stem(type_dataset: str, order: int | None = None) -> str:
-    """Stem of the static (no-tag) feature/result files: ``HI-Small`` or ``HI-Small_o1``.
-
-    Apply it to OUTPUT / READ stems only — never to the ``type_dataset`` handed to the
-    loaders, which names the raw data on disk."""
-    return f"{type_dataset}{order_suffix(order)}"
-
-
 def require_default_order(script: str, why: str) -> None:
     """Exit with a clear message when ``SPARTA_ORDER`` is not 2.
 
     For the entry points that have no first-order counterpart (the CNN-based models need a 3x3
     spatial picture; GraphSAGE uses only log-degree). Left unguarded, ``SPARTA_ORDER=1`` would
-    either crash with an opaque shape error or — for scripts that read the static 90-column
-    table without a tag — silently run on order-2 data and overwrite the order-2 results."""
+    either crash with an opaque shape error or silently run on order-2 data and overwrite the
+    order-2 results."""
     if resolve_order() != 2:
         raise SystemExit(f"{script}: {why} It has no first-order counterpart, so it must run with "
                          f"SPARTA_ORDER unset (or 2); its order-2 results are the reference.")
@@ -160,7 +135,7 @@ def run_tag(timing: Dict[str, Any], order: int | None = None) -> str:
     dynamic feature dir, the ``.npz`` cache, and the per-combo result/model files so a
     sweep's combos coexist instead of overwriting each other.
 
-    ``echo`` ignores the window width in ``load_network_time`` (network_data_loader.py),
+    ``echo`` ignores the window width in ``window_graph`` (network_data_loader.py),
     so the tag branches on echo: echo on -> ``echo{days_echo}``, echo off ->
     ``w{time_width}``, both prefixed by the snapshot grid ``{time_type[0]}{time_step}``
     (e.g. ``d1``) so combos that share a grid — hence the same T and comparable
@@ -179,6 +154,45 @@ def run_tag(timing: Dict[str, Any], order: int | None = None) -> str:
     else:
         base = f"{grid}_w{int(timing['time_width'])}"
     return base + order_suffix(order)
+
+
+# --- Label definition marker -------------------------------------------------------------
+# Node labels AND the row population of snapshot i come from the anchor's own step interval, the
+# TILE [end_i - step, end_i) (network_data_loader.tile_labels); the features stay on the echo /
+# width window. A feature directory written under the previous definition (labels over the whole
+# window) looks identical on disk — same two-column labels tables — so each tag directory carries
+# a marker that says which definition its labels follow. A fresh extraction writes it at the
+# start, scripts/relabel_snapshots.py writes it LAST once every snapshot is relabelled, and
+# every reader (extraction resume, window store) refuses a directory without it.
+
+LABEL_DEF = "anchor-tile-v1"
+LABEL_MARKER = "label_definition.json"      # lives in results/features/<tag>/
+
+
+def write_label_marker(features_dir: str, time_step: int, time_type: str) -> None:
+    """Record that ``features_dir``'s labels follow :data:`LABEL_DEF`. Atomic (temp file +
+    ``os.replace``), so a reader sees either no marker or a complete one."""
+    os.makedirs(features_dir, exist_ok=True)
+    path = os.path.join(features_dir, LABEL_MARKER)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump({"label_def": LABEL_DEF, "time_step": int(time_step), "time_type": str(time_type)}, f)
+    os.replace(tmp, path)
+
+
+def check_label_marker(features_dir: str) -> None:
+    """Raise ValueError unless ``features_dir`` carries a marker for :data:`LABEL_DEF`
+    (missing marker = labels from the old whole-window definition)."""
+    path = os.path.join(features_dir, LABEL_MARKER)
+    fix = (f"Its labels follow an older label definition than {LABEL_DEF!r}; run "
+           f"scripts/relabel_snapshots.py for this timing combo (it rewrites the labels from the "
+           f"raw transactions; the features are reused).")
+    if not os.path.exists(path):
+        raise ValueError(f"{features_dir} has no {LABEL_MARKER}. {fix}")
+    with open(path) as f:
+        found = json.load(f).get("label_def")
+    if found != LABEL_DEF:
+        raise ValueError(f"{path} says label_def={found!r}, expected {LABEL_DEF!r}. {fix}")
 
 
 def resolve_ts_cache_dir(tag: str) -> str | None:
@@ -263,7 +277,7 @@ def suggest_param(trial, name: str, spec: Any):
     return spec
 
 
-# --- Optuna study helpers (shared by experiment_baseline / _LSTM / _CNN) -----------------
+# --- Optuna study helpers (shared by experiment_baseline / _LSTM / _CNN_LSTM) ------------
 # optuna is imported lazily inside each helper so importing this module stays cheap and does
 # not perturb the xgboost-before-torch import order the experiment scripts rely on.
 

@@ -8,13 +8,12 @@
 #                 INDEPENDENT edge-list computation of the node's own in-/out-edge statistics (random
 #                 digraphs with isolated nodes, reciprocal edges, echo-style weights); the order-2
 #                 columns still line up with their names.
-#   3. namespace  run_tag / static_stem add `_o1` only for order 1 and are byte-identical for order 2.
+#   3. namespace  run_tag adds `_o1` only for order 1 and is byte-identical for order 2.
 #   4. reporting  collect_results / extra_metrics parse the `_o1` infix, keep the two orders in
-#                 disjoint rows, and never leave a file unparsed.
+#                 disjoint rows (with the view / model display names of summary.csv), and never leave
+#                 a file unparsed.
 #   5. windows    a first-order window store round-trips with 20 columns and is refused under order 2.
-#   6. static     the first-order static split is identical to the order-2 split even when the two
-#                 feature files list the rows in a different order.
-#   7. comparison scripts/compare_orders.py pairs the two orders, re-aligns permuted prediction rows
+#   6. comparison scripts/compare_orders.py pairs the two orders, re-aligns permuted prediction rows
 #                 for the bootstrap, and refuses pairs whose test rows differ.
 import os
 import sys
@@ -163,18 +162,16 @@ def test_order2_columns_line_up_with_names():
 
 # --------------------------------------------------------------------------------------- 3. namespace
 def test_namespacing_is_a_noop_for_order_2():
-    from src.utils.setup import run_tag, static_stem, resolve_order, order_suffix
+    from src.utils.setup import run_tag, resolve_order, order_suffix
     echo = dict(time_type="days", time_step=1, echo=True, days_echo=3, time_width=1)
     plain = dict(time_type="hours", time_step=6, echo=False, days_echo=3, time_width=24)
     with order(None):
         assert resolve_order() == 2 and order_suffix() == ""
         assert run_tag(echo) == "d1_echo3" and run_tag(plain) == "h6_w24"
-        assert static_stem("HI-Small") == "HI-Small"
     with order(2):
         assert run_tag(echo) == "d1_echo3"
     with order(1):
         assert run_tag(echo) == "d1_echo3_o1" and run_tag(plain) == "h6_w24_o1"
-        assert static_stem("HI-Small") == "HI-Small_o1"
     assert run_tag(echo, order=1) == "d1_echo3_o1"            # explicit argument beats the env
     with order(3):
         try:
@@ -211,43 +208,33 @@ def test_reporting_keeps_the_orders_apart():
         "HI-Small_d1_echo3_K7_forecast_local.txt": ("XGBoost", 0.31),
         "HI-Small_d1_echo3_o1_K7_forecast_local.txt": ("XGBoost", 0.21),
         "HI-Small_h6_w24_o1_K13_nowcast_baselines_XGBoost.txt": ("XGBoost", 0.22),
-        "HI-Small_features_XGBoost.txt": None,
-        "HI-Small_o1_features_XGBoost.txt": None,
-        "HI-Small_HPT_features_XGBoost.txt": None,
-        "HI-Small_o1_HPT_features_XGBoost.txt": None,
+        "HI-Small_h6_w24_o1_K13_nowcast_baselines_NeuralNetwork.txt": ("NeuralNetwork", 0.23),
     }
-    old_dir = cr.EXP_DIR
-    try:
-        with tempfile.TemporaryDirectory() as tmp:
-            cr.EXP_DIR = tmp
-            for fname, spec in names.items():
-                with open(os.path.join(tmp, fname), "w") as fh:
-                    if spec is None:
-                        fh.write("AUC PR: 0.4\nAUC ROC: 0.8\nPrecision: [0.01 0.5]\n" if "HPT" not in fname
-                                 else "best params only\n")
-                    else:
-                        fh.write(_DUMP.format(m=spec[0], pr=spec[1]))
-            df, unparsed = cr.collect()
-    finally:
-        cr.EXP_DIR = old_dir
+    with tempfile.TemporaryDirectory() as tmp:
+        for fname, (model, pr) in names.items():
+            with open(os.path.join(tmp, fname), "w") as fh:
+                fh.write(_DUMP.format(m=model, pr=pr))
+        df, unparsed = cr.collect(exp_dir=tmp, pred_dir=os.path.join(tmp, "no_predictions"))
     assert unparsed == [], unparsed
     assert set(df.neighbourhood_order) == {1, 2}
     # the order-1 tag keeps its infix, so a consumer that ignores the new column cannot mix orders
-    assert set(df[df.neighbourhood_order == 1].run_tag) == {"d1_echo3_o1", "h6_w24_o1", "static_o1"}
-    assert set(df[df.neighbourhood_order == 2].run_tag) == {"d1_echo3", "static"}
-    assert set(df.dataset) == {"HI-Small"}                    # static '_o1' peeled off the dataset
-    assert not df.duplicated(["dataset", "run_tag", "K", "task", "model", "split"]).any()
+    assert set(df[df.neighbourhood_order == 1].run_tag) == {"d1_echo3_o1", "h6_w24_o1"}
+    assert set(df[df.neighbourhood_order == 2].run_tag) == {"d1_echo3"}
+    assert set(df.dataset) == {"HI-Small"}
+    assert not df.duplicated(["dataset", "run_tag", "K", "task", "model", "view", "split"]).any()
+    assert not df.task.isna().any() and not df.K.isna().any()            # no static rows any more
     lstm = df[(df.model == "LSTM") & (df.task == "nowcast")].set_index("neighbourhood_order").AUC_PR
     assert lstm.loc[2] == 0.30 and lstm.loc[1] == 0.20       # o1 never overwrote the order-2 row
-    stat = df[df.task.isna()]
-    assert sorted(zip(stat.neighbourhood_order, stat.run_tag)) == [(1, "static_o1"), (2, "static")]
+    assert set(df.model) == {"LSTM", "XGBoost", "MLP"}       # no 'Local ' prefix, NeuralNetwork shown as MLP
+    local = df[df.run_tag == "d1_echo3_o1"].query("model == 'XGBoost'")
+    assert list(local.view) == ["snapshot"] and list(local.task) == ["forecast"]
 
     assert describe("HI-Small_d1_echo3_o1_K7_nowcast_timeseries.parquet") == \
-        ("HI-Small", "d1_echo3_o1", 7, "nowcast", "", 1)
+        ("HI-Small", "d1_echo3_o1", 7, "nowcast", "sequence", 1)
     assert describe("HI-Small_d1_echo3_K7_forecast_local.parquet") == \
-        ("HI-Small", "d1_echo3", 7, "forecast", "Local ", 2)
-    assert describe("HI-Small_o1_features.parquet") == ("HI-Small", "static_o1", None, None, "", 1)
-    assert describe("HI-Small_features.parquet") == ("HI-Small", "static", None, None, "", 2)
+        ("HI-Small", "d1_echo3", 7, "forecast", "snapshot", 2)
+    assert describe("HI-Small_d1_echo3_K7_forecast_baselines.parquet")[4] == "stacked"
+    assert describe("HI-Small_features.parquet") is None                  # the static names are gone
 
 
 def test_order1_names_cannot_match_order2_globs():
@@ -262,7 +249,10 @@ def test_order1_names_cannot_match_order2_globs():
 
 # ----------------------------------------------------------------------------------------- 5. windows
 def _write_snapshots(features_dir, cols, T=3, n=12, seed=0):
+    """Feature tables + tile-label tables + the label marker, the way extraction / relabel leave a
+    tag directory: the labels hold only the tile-ACTIVE accounts (a subset of the feature nodes)."""
     from src.utils.feature_io import save_table
+    from src.utils.setup import write_label_marker
     rng = np.random.default_rng(seed)
     os.makedirs(features_dir, exist_ok=True)
     for i in range(T):
@@ -270,8 +260,10 @@ def _write_snapshots(features_dir, cols, T=3, n=12, seed=0):
         feat = pd.DataFrame(rng.normal(size=(len(nodes), len(cols))), columns=cols)
         feat.insert(0, "node", nodes)
         save_table(feat, os.path.join(features_dir, f"TST_dynamic_{i}_features"))
-        lab = pd.DataFrame({"Account": nodes, "is_laundering": (rng.random(len(nodes)) < 0.2).astype(int)})
+        active = nodes[::2]                                   # every other node transacted in the tile
+        lab = pd.DataFrame({"Account": active, "is_laundering": (rng.random(len(active)) < 0.3).astype(int)})
         save_table(lab, os.path.join(features_dir, f"TST_dynamic_{i}_labels"))
+    write_label_marker(features_dir, 1, "days")
 
 
 def test_window_store_roundtrip_and_order_guard():
@@ -287,8 +279,9 @@ def test_window_store_roundtrip_and_order_guard():
             assert meta["feature_columns"] == feature_columns(1)
             st = window_store.load_window_store(store, "TST", "")
             values, idx, y, anchors, nodes = window_store.windows_from_store(st, K=2, task="nowcast")
-            assert values.shape == (sum(12 - i for i in range(3)), 20)
+            assert values.shape == (sum(12 - i for i in range(3)), 20)        # every feature row, active or not
             assert idx.shape[1] == 2 and len(y) == len(anchors) == len(nodes) == len(idx)
+            assert len(y) == sum(len(range(0, 12 - i, 2)) for i in (1, 2))     # tile-active rows of anchors K-1..T-1 only
         with order(2):                                         # a first-order store is refused ...
             try:
                 window_store.load_window_store(store, "TST", "")
@@ -304,51 +297,27 @@ def test_window_store_roundtrip_and_order_guard():
                 raise AssertionError("order-2 job must refuse 20-column feature files")
 
 
-# ------------------------------------------------------------------------------------------ 6. static
-def test_static_split_is_shared_across_orders():
-    from scripts.experiment_features import data_prep_features
-    from src.utils.feature_io import save_table
-    rng = np.random.default_rng(5)
-    n = 300
-    nodes = np.array([f"acc{k}" for k in range(n)])
-    labels = pd.DataFrame({"Account": nodes, "is_laundering": (rng.random(n) < 0.1).astype(int)})
-    with tempfile.TemporaryDirectory() as tmp:
-        f2 = pd.DataFrame(rng.normal(size=(n, 4)), columns=list("abcd"))
-        f2.insert(0, "node", nodes)
-        perm = rng.permutation(n)                              # imap_unordered gives another row order
-        f1 = pd.DataFrame(rng.normal(size=(n, 2)), columns=list("ab"))
-        f1.insert(0, "node", nodes[perm])
-        save_table(f2, os.path.join(tmp, "TST_static_features"))
-        save_table(labels, os.path.join(tmp, "TST_static_labels"))
-        save_table(f1, os.path.join(tmp, "TST_o1_static_features"))
-        save_table(labels, os.path.join(tmp, "TST_o1_static_labels"))
-
-        *_, node_test_2 = data_prep_features(tmp, "TST")
-        *_, node_test_naive = data_prep_features(tmp, "TST_o1")                 # no alignment
-        *_, node_test_1 = data_prep_features(tmp, "TST_o1", ref_type="TST")     # aligned to order 2
-    assert set(node_test_naive) != set(node_test_2)            # the hazard is real ...
-    assert list(node_test_1) == list(node_test_2)              # ... and the alignment removes it
-
-
-# ------------------------------------------------------------------------------------ 7. comparison
+# ------------------------------------------------------------------------------------ 6. comparison
 def test_compare_orders_pairs_cells_and_guards_the_bootstrap():
     from scripts import compare_orders as co
     from src.methods import evaluation
 
-    cols = ["dataset", "run_tag", "K", "task", "model", "split", "AUC_PR", "AUC_ROC", "PREVALENCE",
-            "neighbourhood_order"]
+    cols = ["dataset", "run_tag", "K", "task", "model", "view", "split", "AUC_PR", "AUC_ROC", "PREVALENCE",
+            "N_TEST", "N_POS", "COLD_SHARE", "neighbourhood_order"]
     summary = pd.DataFrame([
-        ("A", "d1_echo3", 7, "nowcast", "LSTM", "test", 0.40, 0.90, 0.01, 2),
-        ("A", "d1_echo3_o1", 7, "nowcast", "LSTM", "test", 0.30, 0.85, 0.01, 1),
-        ("A", "static", None, None, "XGBoost", "test", 0.50, 0.95, 0.01, 2),
-        ("A", "static_o1", None, None, "XGBoost", "test", 0.55, 0.94, 0.01, 1),
-        ("A", "d1_echo3", 7, "nowcast", "CNN-LSTM", "test", 0.45, 0.91, 0.01, 2),   # no order-1 twin by design
+        ("A", "d1_echo3", 7, "nowcast", "LSTM", "sequence", "test", 0.40, 0.90, 0.01, 600, 6, 0.1, 2),
+        ("A", "d1_echo3_o1", 7, "nowcast", "LSTM", "sequence", "test", 0.30, 0.85, 0.01, 600, 6, 0.1, 1),
+        ("A", "d1_echo3", 7, "forecast", "XGBoost", "snapshot", "test", 0.50, 0.95, 0.01, 600, 6, 0.1, 2),
+        ("A", "d1_echo3_o1", 7, "forecast", "XGBoost", "snapshot", "test", 0.55, 0.94, 0.01, 600, 6, 0.1, 1),
+        ("A", "d1_echo3", 7, "forecast", "XGBoost", "stacked", "test", 0.52, 0.95, 0.01, 600, 6, 0.1, 2),   # other view: unpaired
+        ("A", "d1_echo3", 7, "nowcast", "CNN-LSTM", "sequence", "test", 0.45, 0.91, 0.01, 600, 6, 0.1, 2),  # no order-1 twin by design
     ], columns=cols)
     paired, unpaired = co.paired_table(summary)
     assert len(paired) == 2 and set(paired.model) == {"LSTM", "XGBoost"}
     d = paired.set_index("model").dAUC_PR
     assert np.isclose(d["LSTM"], 0.10) and np.isclose(d["XGBoost"], -0.05)      # o2 - o1
-    assert list(unpaired.model) == ["CNN-LSTM"] and list(unpaired.only_in) == ["order 2"]
+    assert set(paired.view) == {"sequence", "snapshot"}                          # the pairing key includes the view
+    assert set(unpaired.model) == {"CNN-LSTM", "XGBoost"} and set(unpaired.only_in) == {"order 2"}
 
     rng = np.random.default_rng(0)
     n = 600

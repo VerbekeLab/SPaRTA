@@ -5,8 +5,12 @@
 #
 # For every (dataset, cell, model) a task is reported as
 #   missing : no 'Model: <name>' block in any results/experiments/<stem>_<kind>*.txt
-#             (combined and per-model fan-out dumps both count) -> the task crashed,
-#             timed out mid-trial, or was never submitted;
+#             (combined and per-model fan-out dumps both count) whose predictions table
+#             results/predictions/<same basename>.parquet exists AND carries has_history
+#             -> the task crashed, timed out mid-trial, was never submitted, or was run
+#             under the OLD label definition (a parquet without has_history, or none at
+#             all: such a cell must never look complete; rerunning it is cheap because
+#             its finished study / cached weights skip the tuning);
 #   top-up  : metrics exist but the model's Optuna SQLite (results/tuning/<study>.db) holds
 #             FEWER than n_trials finished (COMPLETE/PRUNED/FAIL) trials -> the walltime
 #             timeout stopped the study short; resubmit and it resumes + the metrics are
@@ -36,6 +40,9 @@
 #   bash slurm/missing_runs.sh                # all datasets
 #   bash slurm/missing_runs.sh AMLSim Tide    # subset
 #
+# The has_history rule needs python + pyarrow (the helper is scripts/missing_predictions.py
+# --stale); without them it is skipped with a warning and only table EXISTENCE is checked.
+#
 # Caveats: a cell that fails BY DESIGN (temporal_split guard on an infeasible grid edit)
 # keeps showing as missing — check its .err log before resubmitting in a loop. Assumes the
 # timeseries and baselines blocks share one storage template (they do; both are
@@ -62,6 +69,24 @@ else
     SUBMIT_ENV=""
 fi
 TOTAL=$((N_TIMING * N_K * N_TASK))
+
+# Predictions tables written before has_history existed (old label definition). One python call
+# for the whole audit: it lists the basenames of results/predictions/*.parquet lacking the column.
+STALE_CHECK=1
+STALE_PREDS=$(python scripts/missing_predictions.py --stale 2>/dev/null) || STALE_CHECK=0
+if [ "$STALE_CHECK" -eq 0 ]; then
+    echo "WARNING: scripts/missing_predictions.py --stale failed (no python/pyarrow on PATH?) -> the" >&2
+    echo "         has_history rule is NOT applied; only the existence of the predictions tables is." >&2
+fi
+# 0 iff the predictions table of metrics dump $1 exists and (when checkable) carries has_history.
+_pred_ok() {
+    local p
+    p="results/predictions/$(basename "$1" .txt).parquet"
+    [ -e "$p" ] || return 1
+    [ "$STALE_CHECK" -eq 1 ] || return 0
+    if grep -qxF "$(basename "$p")" <<<"$STALE_PREDS"; then return 1; fi
+    return 0
+}
 
 # Reading a study's trial count needs the sqlite3 CLI; without it every tuned cell that has a
 # .db lands in 'unknown?' (say so once, up front, rather than 24 times per model).
@@ -170,18 +195,22 @@ for ds in "${datasets[@]}"; do
     for model in $MODELS; do
         kind=$(_kind_of "$model")
         budget=$(_budget_of "$model" "$ds")
-        miss="" topup="" unknown=""
+        miss="" topup="" unknown="" n_stale=0
         for ((i = 0; i < TOTAL; i++)); do
             decode_train "$i"
             # Local-* are forecast-only (the nowcast window baseline already is the local view).
             [[ $model == Local-* && $SPARTA_TASK == nowcast ]] && continue
             stem="${type}_${SPARTA_RUN_TAG}_K${SPARTA_K}_${SPARTA_TASK}"
-            found=0
+            found=0 old=0
             for f in "results/experiments/${stem}_${kind}"*.txt; do
-                if grep -qs "^Model: ${model#Local-}\$" "$f"; then found=1; break; fi
+                if grep -qs "^Model: ${model#Local-}\$" "$f"; then
+                    if _pred_ok "$f"; then found=1; break; fi
+                    old=1                     # metrics exist, predictions absent / without has_history
+                fi
             done
             if [ "$found" -eq 0 ]; then
                 miss="${miss},$i"
+                if [ "$old" -eq 1 ]; then n_stale=$((n_stale + 1)); fi
                 continue
             fi
             # Metrics exist. The study's own trial count decides whether tuning finished:
@@ -210,6 +239,9 @@ for ds in "${datasets[@]}"; do
         gaps=1
         printf '  %-21s missing: %-24s top-up: %-16s unknown?: %s\n' \
             "$model" "${miss:-—}" "${topup:-—}" "${unknown:-—}"
+        if [ "$n_stale" -gt 0 ]; then
+            printf '    (%d of the missing cells have metrics but no predictions table with has_history: old label definition)\n' "$n_stale"
+        fi
         rerun=$(_sorted "${miss}${miss:+${topup:+,}}${topup}")
         if [ -n "$rerun" ]; then
             printf '    -> %ssbatch --array=%s %s\n' "$SUBMIT_ENV" "$rerun" "$(_submit_of "$model" "$ds")"

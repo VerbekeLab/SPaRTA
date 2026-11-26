@@ -24,7 +24,7 @@ from src.utils.setup import (load_config, resolve_dataset, resolve_timing,
                              resolve_ts_cache_dir,
                              resolve_window_store_dir, require_prebuilt_windows,
                              resolve_rescore, require_default_order)
-from src.data.sequence_data import (build_sequence_windows, temporal_split,
+from src.data.sequence_data import (build_sequence_windows, temporal_split, has_history,
                                      fit_scaler_compact, apply_scaler_compact)
 from src.methods.models import (LSTMClassifier, TransformerClassifier, FrameEncoder,
                                 CNNSequenceClassifier)
@@ -116,7 +116,8 @@ if __name__ == "__main__":
     # untouched). See resolve_rescore.
     rescore = resolve_rescore()
 
-    # --- Windowed dataset: identical to experiment_LSTM.py (store -> .npz cache -> assembly).
+    # --- Windowed dataset: identical to experiment_LSTM.py (derived from the window store;
+    # tile-active anchor rows, tile labels, cold-start windows kept).
     values, idx, y, anchors, nodes = build_sequence_windows(
         dataset, type_dataset, echo, K, task,
         features_dir=os.path.join(cs_cfg.get("data_directory", "results/features"), tag),
@@ -134,9 +135,7 @@ if __name__ == "__main__":
     values = apply_scaler_compact(values, mu, sd)
     n_features = values.shape[1]
 
-    def _band(band):
-        return band[(idx[band] >= 0).any(1)]
-    train_idx, val_idx, test_idx = _band(train_idx), _band(val_idx), _band(test_idx)
+    # No row filter (see experiment_LSTM.py): all-masked cold-start windows stay in every band.
 
     values_t = torch.as_tensor(values, dtype=torch.float32).to(device)
     idx_shape = idx.shape
@@ -149,6 +148,7 @@ if __name__ == "__main__":
     test_bands = (to_idx(test_idx), to_y(test_idx))
     y_test = y[test_idx]
     test_anchors, test_nodes = np.asarray(anchors)[test_idx], np.asarray(nodes)[test_idx]
+    test_history = has_history(idx[test_idx])
     del idx
 
     ytr = y[train_idx]
@@ -157,6 +157,7 @@ if __name__ == "__main__":
 
     print(f"values[{n_values:,}, {n_features}] + idx{tuple(idx_shape)} on {device} "
           f"| train {len(train_idx)} val {len(val_idx)} test {len(test_idx)} "
+          f"(cold-start test rows {int((~test_history).sum())}) "
           f"| task={task} K={K} echo={echo}")
 
     os.makedirs("results/tuning", exist_ok=True)
@@ -235,7 +236,8 @@ if __name__ == "__main__":
         if not scores:
             raise SystemExit("[rescore] nothing scored: no checkpoint found for the selected models")
         evaluation.compare_to_metrics(f"results/experiments/{stem}_cnnseq*.txt", scores, y_test)
-        evaluation.save_predictions(pred_path, scores, y_test, test_anchors, test_nodes)
+        evaluation.save_predictions(pred_path, scores, y_test, test_anchors, test_nodes,
+                                    has_history=test_history)
         print(f"Wrote predictions -> {pred_path}")
         sys.exit(0)
 
@@ -245,5 +247,6 @@ if __name__ == "__main__":
 
     metrics_path = f"results/experiments/{stem}_cnnseq{model_suffix}.txt"
     evaluation.write_metrics(metrics_path, scores, y_test)
-    evaluation.save_predictions(pred_path, scores, y_test, test_anchors, test_nodes)
+    evaluation.save_predictions(pred_path, scores, y_test, test_anchors, test_nodes,
+                                has_history=test_history)
     print(f"Wrote metrics -> {metrics_path}")

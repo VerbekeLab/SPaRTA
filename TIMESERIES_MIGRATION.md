@@ -1,5 +1,12 @@
 # SPaRTA — Time-series migration (notebook → repository .py)
 
+> **Historical document (anchor-label revision, 2026-11).** This file records an earlier stage of the project and is
+> kept for reference only; it is not updated and some of what it describes no longer exists (the static / aggregated
+> experiments, the VGG16 track and the image renderer were removed). Where it refers to how node labels
+> are derived (any laundering transaction in the whole echo / width window), that definition **was superseded by the
+> anchor-tile definition**: rows and labels now come from the anchor's own step interval. See `CLAUDE.md` ("Node
+> labels") for the current definition and `slurm/README.md` for the rerun order.
+
 > **Purpose:** self-contained, resumable checklist for porting `notebooks/test_timeseries.ipynb`
 > into the package per the "Migration to the repository (.py)" section of
 > `notebooks/TIMESERIES_PLAN.md`. Works for **all datasets** (AMLWorld, AMLSim, Tide),
