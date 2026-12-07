@@ -14,6 +14,12 @@
 # Nowcast is excluded: its window baseline already reads only the anchor step, so a local
 # nowcast run would reproduce it bit-for-bit. Outputs go to their own *_local stem and
 # local_* Optuna studies, so they never resume or overwrite the window baseline's.
+#
+# SPARTA_BASELINE_VIEW=stacked is the NOWCAST counterpart of the stacked (all-K) forecast baseline:
+# the same rows and split, but the K window steps t-K+1..t (anchor last) flattened to K*90 features
+# instead of the anchor step alone, so a sequence model and a baseline see the same history on
+# nowcast too. Nowcast-only (the forecast window baseline already is the stacked view). Outputs go
+# to their own *_stacked stem and stacked_* Optuna studies.
 import os
 import sys
 DIR = "./"
@@ -228,7 +234,7 @@ def stored_best_params(kind, stem, model):
                      f"results/tuning/{kind}_{stem}*_best_params.json")
 
 
-def _xgb_arrays(values, band_idx, K, task, local=False):
+def _xgb_arrays(values, band_idx, K, task, local=False, stack_nowcast=False):
     """Per-task 2D feature array for ONE band, gathered straight from the compact
     (values, idx) form — the dense [N, K, 90] window tensor is never materialised.
     nowcast  -> anchor step (K-1) only, 90 feats.
@@ -238,6 +244,7 @@ def _xgb_arrays(values, band_idx, K, task, local=False):
     shorter would silently handicap them and confound the sequential-vs-not comparison.
     local    -> last window step (K-1) only, 90 feats, for either task: the deliberate
     single-snapshot ablation (SPARTA_BASELINE_VIEW=local), not the window baseline.
+    stack_nowcast -> nowcast with ALL K steps flattened (K*90), anchor last (SPARTA_BASELINE_VIEW=stacked).
 
     `band_idx` is this band's [n, K] slice of idx. Absent steps (-1) read as 0.0, matching
     _expand_windows: a cold-start forecast row (node absent from the whole window, or from the
@@ -248,7 +255,7 @@ def _xgb_arrays(values, band_idx, K, task, local=False):
     real dense 2D matrix (XGBoost's DMatrix, sklearn), but only for this band — the old flow
     built the full-population tensor first and copied each band out of it, roughly doubling
     the peak."""
-    if task == "nowcast" or local:
+    if (task == "nowcast" and not stack_nowcast) or local:
         col = band_idx[:, K - 1]
         out = values[np.maximum(col, 0)]
         out[col < 0] = 0.0
@@ -318,18 +325,24 @@ if __name__ == "__main__":
         # Keep canonical order regardless of how the user listed them.
         selected = [m for m in ALL_MODELS if m in chosen]
 
-    # window (default) = the K-step baselines; local = last window step only (see header).
+    # window (default) = the K-step baselines; local = last window step only; stacked = all K steps on
+    # NOWCAST too (see header).
     view = os.environ.get("SPARTA_BASELINE_VIEW", "window").strip().lower()
-    if view not in ("window", "local"):
-        raise SystemExit(f"Unknown SPARTA_BASELINE_VIEW {view!r}; expected 'window' or 'local'.")
+    if view not in ("window", "local", "stacked"):
+        raise SystemExit(f"Unknown SPARTA_BASELINE_VIEW {view!r}; expected 'window', 'local' or 'stacked'.")
     local = view == "local"
+    stacked = view == "stacked"
+    if stacked and task != "nowcast":
+        raise SystemExit(
+            "SPARTA_BASELINE_VIEW=stacked is nowcast-only: the forecast window baseline already reads all K "
+            "steps, so it IS the stacked forecast. Submit the EVEN (nowcast) array indices only: --array=0-22:2.")
     if local and task == "nowcast":
         raise SystemExit(
             "SPARTA_BASELINE_VIEW=local is forecast-only: the nowcast window baseline already "
             "uses only the anchor snapshot, so it IS the local nowcast. Submit the ODD (forecast) "
             "array indices only.")
-    kind = "local" if local else "baselines"           # metrics file kind (collect_results.py)
-    study_prefix = "local" if local else "baseline"    # Optuna study / .db name prefix
+    kind = view if view != "window" else "baselines"            # metrics file kind (collect_results.py)
+    study_prefix = view if view != "window" else "baseline"     # Optuna study / .db name prefix
 
     # Per-combo stem for all outputs (tag already encodes echo + snapshot grid). When a strict
     # subset of models runs (fan-out mode), suffix the outputs by the selected models so the
@@ -374,9 +387,9 @@ if __name__ == "__main__":
     yval = y[val_idx]
     y_test = y[test_idx]
 
-    Xtr2d = _xgb_arrays(values, idx[train_idx], K, task, local=local)
-    Xval2d = _xgb_arrays(values, idx[val_idx], K, task, local=local)
-    Xte2d = _xgb_arrays(values, idx[test_idx], K, task, local=local)
+    Xtr2d = _xgb_arrays(values, idx[train_idx], K, task, local=local, stack_nowcast=stacked)
+    Xval2d = _xgb_arrays(values, idx[val_idx], K, task, local=local, stack_nowcast=stacked)
+    Xte2d = _xgb_arrays(values, idx[test_idx], K, task, local=local, stack_nowcast=stacked)
     n_rows_values = len(values)
     del values, idx    # the models read only the 2D band arrays above
     print(f"Baselines {selected} ({view} view) | task={task} K={K} echo={echo} | "

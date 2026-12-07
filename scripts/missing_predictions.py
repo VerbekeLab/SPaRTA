@@ -34,6 +34,7 @@ FAMILIES = [  # (label, regex on the metrics basename)
     ("CNN-LSTM/CNN-Transformer", r"_(?:nowcast|forecast)_cnnseq"),
     ("window baselines", r"_(?:nowcast|forecast)_baselines"),
     ("local baselines", r"_(?:nowcast|forecast)_local"),
+    ("stacked nowcast baselines", r"_nowcast_stacked"),
     ("GraphSAGE", r"_(?:nowcast|forecast)_gnn"),
 ]
 

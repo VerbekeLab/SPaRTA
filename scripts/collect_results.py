@@ -7,9 +7,10 @@
 # Run from the repo root: python scripts/collect_results.py
 #
 # Filename conventions parsed (set by the experiment scripts, unchanged):
-#   {type}_{tag}_K{K}_{task}_{timeseries|cnnseq|baselines|local|gnn}[_<models>].txt   (write_metrics
+#   {type}_{tag}_K{K}_{task}_{timeseries|cnnseq|baselines|local|stacked|gnn}[_<models>].txt   (write_metrics
 #   blocks; cnnseq = the CNN->LSTM/Transformer models of experiment_CNN_LSTM.py; local =
-#   experiment_baseline.py's SPARTA_BASELINE_VIEW=local; gnn = the GraphSAGE-1L / GraphSAGE-2L
+#   experiment_baseline.py's SPARTA_BASELINE_VIEW=local; stacked = SPARTA_BASELINE_VIEW=stacked, the
+#   nowcast baselines on all K steps flattened; gnn = the GraphSAGE-1L / GraphSAGE-2L
 #   models of experiment_GNN.py)
 # where tag matches <g><step>_(echo<days>|w<width>)[_o<order>] with g the time_type initial
 # (d=days, h=hours, ...), e.g. d1_echo3 / d2_w3 / h6_echo1.
@@ -24,7 +25,8 @@
 #          local-view baselines see is the `view` column.
 #   view   what the model reads, derived from (file kind, task): baselines+nowcast -> snapshot,
 #          baselines+forecast -> stacked (all K steps flattened), local+forecast -> snapshot (the
-#          last step only), timeseries|cnnseq -> sequence, gnn -> graph.
+#          last step only), stacked+nowcast -> stacked (all K steps flattened, like the forecast window
+#          baselines), timeseries|cnnseq -> sequence, gnn -> graph.
 #   N_TEST, N_POS, COLD_SHARE  from results/predictions/<same basename>.parquet (y_true,
 #          has_history): test rows, positives among them, share of rows with NO observed history in
 #          the K-step window (has_history == False). PREVALENCE = N_POS / N_TEST, the AUC-PR of a
@@ -68,7 +70,7 @@ COLUMNS = ["dataset", "run_tag", "K", "task", "model", "view", "split", "AUC_PR"
 # BEFORE _K, so it can never be mistaken for the trailing _<models> fan-out group.
 DYNAMIC_RE = re.compile(
     r"^(?P<type>.+?)_(?P<tag>[a-z]\d+_(?:echo\d+|w\d+)(?:_o(?P<order>\d+))?)_K(?P<K>\d+)_"
-    r"(?P<task>nowcast|forecast)_(?P<kind>timeseries|cnnseq|baselines|local|gnn)"
+    r"(?P<task>nowcast|forecast)_(?P<kind>timeseries|cnnseq|baselines|local|stacked|gnn)"
     r"(?:_(?P<models>[A-Za-z][A-Za-z-]*))?\.txt$"
 )
 _PR = re.compile(r"AUC PR:\s*([0-9.eE+\-]+)")
@@ -97,6 +99,8 @@ def view_of(kind, task):
         return "snapshot" if task == "nowcast" else "stacked"
     if kind == "local":
         return "snapshot"                   # the local view: the last window step only
+    if kind == "stacked":
+        return "stacked"                    # nowcast baselines on all K steps flattened
     if kind in ("timeseries", "cnnseq"):
         return "sequence"
     if kind == "gnn":

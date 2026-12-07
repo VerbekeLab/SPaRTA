@@ -32,9 +32,14 @@
 #   NeuralNetwork (MLP)              -> train_baseline_nn.slurm <Dataset>
 #   Local-XGBoost / Local-IsolationForest -> train_local.slurm <Dataset> xgboost|iforest
 #   Local-NeuralNetwork              -> train_local_nn.slurm <Dataset>
+#   Stacked-XGBoost / Stacked-IsolationForest -> train_baseline.slurm <Dataset> xgboost|iforest,
+#                                       with --export=ALL,SPARTA_BASELINE_VIEW=stacked
+#   Stacked-NeuralNetwork            -> train_baseline_nn.slurm <Dataset>, same --export
 #   GraphSAGE-1L / GraphSAGE-2L      -> train_gnn.slurm <Dataset>   (fixed params, no study)
 # The Local-* models (SPARTA_BASELINE_VIEW=local) are forecast-only, so only the ODD cells are
 # audited for them; their dumps are {stem}_local*.txt with plain 'Model: XGBoost' blocks.
+# The Stacked-* models (SPARTA_BASELINE_VIEW=stacked: the baselines on all K steps, NOWCAST) are
+# nowcast-only, so only the EVEN cells are audited; dumps {stem}_stacked*.txt, studies stacked_xgb_* / stacked_nn_*.
 #
 # Usage (repo root, on the machine that holds results/ — i.e. the cluster):
 #   bash slurm/missing_runs.sh                # all datasets
@@ -42,6 +47,19 @@
 #
 # The has_history rule needs python + pyarrow (the helper is scripts/missing_predictions.py
 # --stale); without them it is skipped with a warning and only table EXISTENCE is checked.
+#
+# PREREQUISITE GUARD. A training cell can only run when its tag has (1) feature tables stamped
+# with label_definition.json and (2) a current format-2 window store (the GPU jobs set
+# SPARTA_REQUIRE_WINDOWS=1 and die in seconds without it — jobs 63017997/63017998 were 48 such
+# tasks: the first-order Tide sweep was topped up before its features were even extracted).
+# So a missing/top-up cell whose tag lacks either is reported as "blocked" and gets NO `->`
+# resubmission command; the reason and the stage command to run first go to STDERR (stdout is
+# filtered away by the `sed -n 's/^ *-> //p'` pipelines, which would otherwise look "complete").
+# The guard checks files only — it cannot see queued jobs. When the missing stages are submitted in
+# the SAME command (the extract -> build -> train chain with --dependency=afterok), set
+#   MISSING_RUNS_CHAINED=1
+# to switch the guard off and print every command. Same for a store disabled via
+# SPARTA_WINDOW_STORE=off (then only the features are checked).
 #
 # Caveats: a cell that fails BY DESIGN (temporal_split guard on an infeasible grid edit)
 # keeps showing as missing — check its .err log before resubmitting in a loop. Assumes the
@@ -56,7 +74,8 @@ shopt -s nullglob
 source slurm/sweep_common.sh
 
 MODELS="LSTM Transformer CNN-LSTM CNN-Transformer XGBoost NeuralNetwork IsolationForest
-        Local-XGBoost Local-NeuralNetwork Local-IsolationForest GraphSAGE-1L GraphSAGE-2L"
+        Local-XGBoost Local-NeuralNetwork Local-IsolationForest
+        Stacked-XGBoost Stacked-NeuralNetwork Stacked-IsolationForest GraphSAGE-1L GraphSAGE-2L"
 # First-order audit (SPARTA_ORDER=1 bash slurm/missing_runs.sh): the CNN-based models and
 # GraphSAGE have no first-order counterpart, so they are not part of that sweep. The stems below
 # come from decode_train -> SPARTA_RUN_TAG, which already carries the _o1 infix, so the dumps,
@@ -129,8 +148,8 @@ _budget_of() {
     case $1 in
         LSTM|Transformer) sec=timeseries; key=n_trials ;;
         CNN-LSTM|CNN-Transformer) sec=cnn_seq; key=n_trials ;;
-        XGBoost|Local-XGBoost)             sec=baselines;  key=n_trials ;;
-        NeuralNetwork|Local-NeuralNetwork) sec=baselines;  key=nn_n_trials ;;
+        XGBoost|Local-XGBoost|Stacked-XGBoost)             sec=baselines;  key=n_trials ;;
+        NeuralNetwork|Local-NeuralNetwork|Stacked-NeuralNetwork) sec=baselines;  key=nn_n_trials ;;
         *)                echo ""; return ;;
     esac
     v=$(_cfg_field "$2" "$sec" "$key")
@@ -148,7 +167,7 @@ _finished_trials() {
 
 _kind_of() {
     case $1 in LSTM|Transformer) echo timeseries ;; CNN-LSTM|CNN-Transformer) echo cnnseq ;;
-               Local-*) echo local ;; GraphSAGE-*) echo gnn ;; *) echo baselines ;; esac
+               Local-*) echo local ;; Stacked-*) echo stacked ;; GraphSAGE-*) echo gnn ;; *) echo baselines ;; esac
 }
 _study_of() {   # study name for model $1 on stem $2 ('' = untuned, no study)
     case $1 in
@@ -160,7 +179,9 @@ _study_of() {   # study name for model $1 on stem $2 ('' = untuned, no study)
         NeuralNetwork)   echo "baseline_nn_$2" ;;
         Local-XGBoost)       echo "local_xgb_$2" ;;
         Local-NeuralNetwork) echo "local_nn_$2" ;;
-        IsolationForest|Local-IsolationForest|GraphSAGE-*) echo "" ;;
+        Stacked-XGBoost)       echo "stacked_xgb_$2" ;;
+        Stacked-NeuralNetwork) echo "stacked_nn_$2" ;;
+        IsolationForest|Local-IsolationForest|Stacked-IsolationForest|GraphSAGE-*) echo "" ;;
     esac
 }
 _submit_of() {  # script + args resubmitting model $1 for dataset $2
@@ -175,10 +196,51 @@ _submit_of() {  # script + args resubmitting model $1 for dataset $2
         Local-XGBoost)         echo "slurm/train_local.slurm $2 xgboost" ;;
         Local-NeuralNetwork)   echo "slurm/train_local_nn.slurm $2" ;;
         Local-IsolationForest) echo "slurm/train_local.slurm $2 iforest" ;;
+        # the stacked nowcast baselines reuse the window-baseline scripts; the view is an sbatch --export
+        Stacked-XGBoost)       echo "--export=ALL,SPARTA_BASELINE_VIEW=stacked slurm/train_baseline.slurm $2 xgboost" ;;
+        Stacked-NeuralNetwork) echo "--export=ALL,SPARTA_BASELINE_VIEW=stacked slurm/train_baseline_nn.slurm $2" ;;
+        Stacked-IsolationForest) echo "--export=ALL,SPARTA_BASELINE_VIEW=stacked slurm/train_baseline.slurm $2 iforest" ;;
         GraphSAGE-*)           echo "slurm/train_gnn.slurm $2" ;;
     esac
 }
 _sorted() { printf '%s\n' $(printf '%s' "$1" | tr ',' ' ') | sort -n | paste -sd, -; }
+
+CHAINED="${MISSING_RUNS_CHAINED:-0}"
+
+# Directory of the window store of tag $1 — mirrors src/utils/setup.py:resolve_window_store_dir.
+# Returns 1 (prints nothing) when the store is disabled.
+_store_dir_of() {
+    local raw lc
+    raw=$(printf '%s' "${SPARTA_WINDOW_STORE:-}" | tr -d '[:space:]')
+    lc=$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')
+    case "$lc" in off|0|none|false) return 1 ;; esac
+    if [ -n "$raw" ]; then printf '%s/%s' "$raw" "$1"
+    elif [ -n "${VSC_SCRATCH:-}" ]; then printf '%s/SPaRTA/windows/%s' "$VSC_SCRATCH" "$1"
+    else printf 'results/windows/%s' "$1"
+    fi
+}
+
+# Why a training cell of tag $1 (echo flag $2: true|false) cannot run yet: prints "features" (no
+# stamped feature tables -> run extraction/relabel first), "store" (no window store -> build_windows)
+# or "stale-store" (a store of another format/label definition -> rebuild); nothing when ready.
+# Uses the globals $type (filename prefix) set by the dataset loop below.
+_blocker() {
+    local tag=$1 suffix="" dir part meta
+    [ "$2" = "true" ] && suffix="_echo"
+    if ! grep -qs '"anchor-tile-v1"' "results/features/$tag/label_definition.json"; then
+        printf 'features'; return 0
+    fi
+    dir=$(_store_dir_of "$tag") || return 0          # store disabled: nothing more to check
+    meta="$dir/${type}${suffix}_meta.json"
+    for part in values offsets node_codes node_universe labels active; do
+        [ -e "$dir/${type}${suffix}_${part}.npy" ] || { printf 'store'; return 0; }
+    done
+    [ -e "$meta" ] || { printf 'store'; return 0; }
+    if ! grep -q '"format_version": 2' "$meta" || ! grep -q '"label_def": "anchor-tile-v1"' "$meta"; then
+        printf 'stale-store'
+    fi
+    return 0
+}
 
 datasets=("$@")
 [ ${#datasets[@]} -eq 0 ] && datasets=("${DATASETS[@]}")
@@ -192,6 +254,8 @@ for ds in "${datasets[@]}"; do
     fi
     echo "=== $ds (files prefixed ${type}_; $TOTAL cells per model; neighbourhood order $SPARTA_ORDER) ==="
     gaps=0
+    printed=""        # resubmission commands already printed for this dataset (see below)
+    guard_tags=""     # " tag:reason" entries of tags the prerequisite guard blocked (this dataset)
     for model in $MODELS; do
         kind=$(_kind_of "$model")
         budget=$(_budget_of "$model" "$ds")
@@ -200,10 +264,13 @@ for ds in "${datasets[@]}"; do
             decode_train "$i"
             # Local-* are forecast-only (the nowcast window baseline already is the local view).
             [[ $model == Local-* && $SPARTA_TASK == nowcast ]] && continue
+            # Stacked-* are nowcast-only (the forecast window baseline already is the stacked view).
+            [[ $model == Stacked-* && $SPARTA_TASK == forecast ]] && continue
             stem="${type}_${SPARTA_RUN_TAG}_K${SPARTA_K}_${SPARTA_TASK}"
             found=0 old=0
             for f in "results/experiments/${stem}_${kind}"*.txt; do
-                if grep -qs "^Model: ${model#Local-}\$" "$f"; then
+                bare=${model#Local-}; bare=${bare#Stacked-}
+                if grep -qs "^Model: ${bare}\$" "$f"; then
                     if _pred_ok "$f"; then found=1; break; fi
                     old=1                     # metrics exist, predictions absent / without has_history
                 fi
@@ -242,11 +309,63 @@ for ds in "${datasets[@]}"; do
         if [ "$n_stale" -gt 0 ]; then
             printf '    (%d of the missing cells have metrics but no predictions table with has_history: old label definition)\n' "$n_stale"
         fi
-        rerun=$(_sorted "${miss}${miss:+${topup:+,}}${topup}")
+        want="${miss}${miss:+${topup:+,}}${topup}"
+        # Prerequisite guard: keep only the cells whose tag has features + a current window store.
+        blocked="" ready=""
+        if [ "$CHAINED" -eq 1 ]; then
+            ready="$want"
+        else
+            for i in $(printf '%s' "$want" | tr ',' ' '); do
+                decode_train "$i"
+                why=$(_blocker "$SPARTA_RUN_TAG" "$SPARTA_ECHO")
+                if [ -z "$why" ]; then
+                    ready="${ready},$i"
+                else
+                    blocked="${blocked},$i"
+                    case "$guard_tags " in
+                        *" ${SPARTA_RUN_TAG}:${why} "*) ;;
+                        *) guard_tags="${guard_tags} ${SPARTA_RUN_TAG}:${why}" ;;
+                    esac
+                fi
+            done
+            ready="${ready#,}" blocked="${blocked#,}"
+        fi
+        if [ -n "$blocked" ]; then
+            printf '    blocked (no features / window store yet, see the note below): %s\n' "$(_sorted "$blocked")"
+        fi
+        rerun=""
+        [ -n "$ready" ] && rerun=$(_sorted "$ready")
         if [ -n "$rerun" ]; then
-            printf '    -> %ssbatch --array=%s %s\n' "$SUBMIT_ENV" "$rerun" "$(_submit_of "$model" "$ds")"
+            cmd="${SUBMIT_ENV}sbatch --array=${rerun} $(_submit_of "$model" "$ds")"
+            # GraphSAGE-1L and GraphSAGE-2L are trained by ONE train_gnn.slurm task, so both models
+            # map to the same command: print it once, or a pipe into `bash` submits it twice.
+            case "$printed" in
+                *"|$cmd|"*) ;;
+                *) printf '    -> %s\n' "$cmd"; printed="$printed|$cmd|" ;;
+            esac
         fi
     done
     [ "$gaps" -eq 0 ] && echo "  all models complete for $ds"
+    if [ -n "$guard_tags" ]; then
+        # stderr, not stdout: the `sed -n 's/^ *-> //p'` pipelines drop stdout, and an empty result
+        # there would read as "nothing left to do". No line here starts with "->" for the same reason.
+        {
+            echo "GUARD ($ds): these tags are not ready, so NO resubmission command was printed for their cells:"
+            for e in $guard_tags; do
+                case "${e#*:}" in
+                    features)    echo "  ${e%%:*}: no stamped feature tables in results/features/${e%%:*}/" ;;
+                    store)       echo "  ${e%%:*}: features exist but there is no window store" ;;
+                    stale-store) echo "  ${e%%:*}: the window store is of another format / label definition" ;;
+                esac
+            done
+            echo "  Run the missing stage first (all tags of $ds; each is skipped when already done):"
+            case "$guard_tags" in
+                *:features*) echo "    ${SUBMIT_ENV}bash slurm/submit.sh slurm/extract_features_dynamic.slurm $ds" ;;
+            esac
+            echo "    ${SUBMIT_ENV}bash slurm/submit.sh slurm/build_windows.slurm $ds   # with --dependency=afterok:<extract job> if extraction is not finished"
+            echo "  Then run this audit again. If those stages are ALREADY queued or are submitted in the same command"
+            echo "  (extract -> build -> train chained with --dependency=afterok), set MISSING_RUNS_CHAINED=1 to print the commands."
+        } >&2
+    fi
     echo
 done

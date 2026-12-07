@@ -95,6 +95,14 @@ grid itself stays in lockstep — only the `#SBATCH --array=` line is hand-kept)
   dumps, so it never resumes or overwrites the window baseline's. In `summary.csv` the local view is not a separate
   model: its rows are the `snapshot` view of XGBoost / MLP / IsolationForest on forecast (the nowcast baselines are
   the `snapshot` view on nowcast), while the window baselines on forecast are the `stacked` view.
+  **Stacked nowcast baselines** — the missing fourth cell of that 2 x 2 (nowcast/forecast x anchor-only/all-K): the same
+  `train_baseline.slurm` (XGBoost + IsolationForest) and `train_baseline_nn.slurm` (MLP) scripts, run with
+  `--export=ALL,SPARTA_BASELINE_VIEW=stacked` on the EVEN indices (`--array=0-22:2`, the nowcast cells). The script then
+  flattens the K window steps `t-K+1..t` (anchor last, K*90 features, memory like a forecast cell) instead of the anchor step
+  alone, so a sequence model and a baseline see the same history on nowcast too. The view is refused on a forecast cell
+  (the window baseline already is the stacked forecast). Own `stacked_xgb_*` / `stacked_nn_*` studies and
+  `*_nowcast_stacked*.txt` dumps; in `summary.csv` they are the `stacked` view on nowcast. `missing_runs.sh` audits them as
+  `Stacked-XGBoost` / `Stacked-NeuralNetwork` / `Stacked-IsolationForest` and prints the `--export` command. Not run for order 1.
   `train_gnn.slurm` (GPU, `experiment_GNN.py`) runs **GraphSAGE** as in GARG-AML: log(1 + degree)
   as the only node feature, a 1- and a 2-layer model (one vs two hops), fixed hyperparameters (the
   `gnn` config block, no Optuna). Same rows and split as each window cell (the rows come from the window store,
@@ -364,7 +372,10 @@ Job names get an `_o1` suffix (`slurm/submit.sh`). **Not run for order 1** — t
 (GraphSAGE uses only log-degree; its order-2 results are the reference). Audit and monitor the
 order-1 sweep with the same env: `SPARTA_ORDER=1 bash slurm/missing_runs.sh AMLSim` /
 `SPARTA_ORDER=1 bash slurm/status.sh` (CNN-seq/GNN are left out of the audit). Resubmission commands
-it prints carry the `SPARTA_ORDER=1` prefix.
+it prints carry the `SPARTA_ORDER=1` prefix. `missing_runs.sh` also has a **prerequisite guard**: a cell whose
+tag has no stamped features or no current window store gets no `->` command; a `GUARD` note on stderr says which
+stage to run first. When extraction → build → training are submitted in the *same* command (the block above with
+`--dependency=afterok`), export `MISSING_RUNS_CHAINED=1` next to `SPARTA_ORDER=1` to switch the guard off.
 
 `collect_results.py` keeps both orders in `summary.csv`: `run_tag` retains the infix
 (`d1_echo3_o1`) and a last column `neighbourhood_order` is 2 or 1. Then
@@ -385,7 +396,7 @@ it prints carry the `SPARTA_ORDER=1` prefix.
   the relabel stage, at the start of a fresh extraction.
 - `results/windows/<tag>/` (`$VSC_SCRATCH/SPaRTA/windows/<tag>` on VSC) — the format-2 window store: `_values.npy`,
   `_offsets.npy`, `_node_codes.npy`, `_node_universe.npy`, `_labels.npy`, `_active.npy`, `_meta.json` (with `label_def`).
-- `results/experiments/{type}_{tag}_K{K}_{task}_{timeseries|cnnseq|baselines|local|gnn}.txt|.png` — per-combo metrics.
+- `results/experiments/{type}_{tag}_K{K}_{task}_{timeseries|cnnseq|baselines|local|stacked|gnn}.txt|.png` — per-combo metrics.
 - `results/tuning/…_best_params.json` — best HPs (+ val AUC-PR where tuned) per combo / model.
 - `results/models/{LSTM|Transformer|GraphSAGE-1L|GraphSAGE-2L}_{type}_{tag}_K{K}_{task}.pt` —
   saved checkpoints (state_dict + best params). XGBoost/MLP/IsolationForest are not checkpointed

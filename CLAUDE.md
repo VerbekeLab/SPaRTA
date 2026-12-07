@@ -149,7 +149,9 @@ in the anchor-label revision, so every model of a dataset is scored on the same 
   kind infixes `timeseries|cnnseq|baselines|local|gnn` and the slurm scripts keep their names. `summary.csv` has a
   `model` column (base name only, no `Local ` prefix) and a `view` column: `snapshot` (baselines+nowcast and
   local+forecast: only the anchor snapshot), `stacked` (baselines+forecast: all K snapshots flattened),
-  `sequence` (`timeseries` / `cnnseq`), `graph` (`gnn`).
+  `sequence` (`timeseries` / `cnnseq`), `graph` (`gnn`). The baselines also exist as **stacked nowcast** runs
+  (`SPARTA_BASELINE_VIEW=stacked`, nowcast cells only, `--array=0-22:2` on `train_baseline*.slurm`): all K steps flattened
+  with the anchor last, kind infix `stacked`, studies `stacked_xgb_*` / `stacked_nn_*`, `view = stacked` on nowcast.
   `src/data/utils/synthetic.py` is an empty placeholder to
   be implemented — fill them in following the patterns of the populated siblings; don't delete.
 - **Configs** — [config/data/config.yaml](config/data/config.yaml) selects the active `dataset` and holds
