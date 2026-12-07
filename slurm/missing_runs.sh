@@ -79,10 +79,12 @@ MODELS="LSTM Transformer CNN-LSTM CNN-Transformer XGBoost NeuralNetwork Isolatio
 # First-order audit (SPARTA_ORDER=1 bash slurm/missing_runs.sh): the CNN-based models and
 # GraphSAGE have no first-order counterpart, so they are not part of that sweep. The stems below
 # come from decode_train -> SPARTA_RUN_TAG, which already carries the _o1 infix, so the dumps,
-# studies and .db files audited are the order-1 ones.
+# studies and .db files audited are the order-1 ones. The stacked nowcast baselines ARE part of it
+# (all three baseline views per order, so every baseline cell pairs with its order-2 twin).
 if [[ "$SPARTA_ORDER" == "1" ]]; then
     MODELS="LSTM Transformer XGBoost NeuralNetwork IsolationForest
-            Local-XGBoost Local-NeuralNetwork Local-IsolationForest"
+            Local-XGBoost Local-NeuralNetwork Local-IsolationForest
+            Stacked-XGBoost Stacked-NeuralNetwork Stacked-IsolationForest"
     SUBMIT_ENV="SPARTA_ORDER=1 "      # prefix for the printed resubmission commands
 else
     SUBMIT_ENV=""

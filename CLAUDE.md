@@ -102,7 +102,7 @@ in the anchor-label revision, so every model of a dataset is scored on the same 
   byte-identical to before. The baseline is **windowed only** (the static family is gone).
   Existing 2-hop files can't be masked into order 1 (group 0 of the 2-hop picture holds off-path nodes, so
   its 01/10 cells are not pure own-edge statistics) — it is re-extracted (with the tile labels and marker from the
-  start). Run for order 1: LSTM/Transformer, window baselines (+ local view). **Not** run (refused by
+  start). Run for order 1: LSTM/Transformer, window baselines (+ local view, + stacked nowcast view). **Not** run (refused by
   `require_default_order` / `require_order2`): CNN-LSTM/Transformer (need the 3×3 picture) and GraphSAGE
   (log-degree only; order-2 results are the reference). Reporting: `summary.csv` has a `neighbourhood_order` column
   and `run_tag` keeps the infix; [scripts/compare_orders.py](scripts/compare_orders.py) pairs the cells (and
@@ -151,7 +151,8 @@ in the anchor-label revision, so every model of a dataset is scored on the same 
   local+forecast: only the anchor snapshot), `stacked` (baselines+forecast: all K snapshots flattened),
   `sequence` (`timeseries` / `cnnseq`), `graph` (`gnn`). The baselines also exist as **stacked nowcast** runs
   (`SPARTA_BASELINE_VIEW=stacked`, nowcast cells only, `--array=0-22:2` on `train_baseline*.slurm`): all K steps flattened
-  with the anchor last, kind infix `stacked`, studies `stacked_xgb_*` / `stacked_nn_*`, `view = stacked` on nowcast.
+  with the anchor last, kind infix `stacked`, studies `stacked_xgb_*` / `stacked_nn_*`, `view = stacked` on nowcast
+  (run for both neighbourhood orders).
   `src/data/utils/synthetic.py` is an empty placeholder to
   be implemented — fill them in following the patterns of the populated siblings; don't delete.
 - **Configs** — [config/data/config.yaml](config/data/config.yaml) selects the active `dataset` and holds

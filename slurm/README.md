@@ -102,7 +102,8 @@ grid itself stays in lockstep — only the `#SBATCH --array=` line is hand-kept)
   alone, so a sequence model and a baseline see the same history on nowcast too. The view is refused on a forecast cell
   (the window baseline already is the stacked forecast). Own `stacked_xgb_*` / `stacked_nn_*` studies and
   `*_nowcast_stacked*.txt` dumps; in `summary.csv` they are the `stacked` view on nowcast. `missing_runs.sh` audits them as
-  `Stacked-XGBoost` / `Stacked-NeuralNetwork` / `Stacked-IsolationForest` and prints the `--export` command. Not run for order 1.
+  `Stacked-XGBoost` / `Stacked-NeuralNetwork` / `Stacked-IsolationForest` and prints the `--export` command. Run for
+  order 1 too (see "First-order baseline"), so every baseline view pairs with its order-2 twin.
   `train_gnn.slurm` (GPU, `experiment_GNN.py`) runs **GraphSAGE** as in GARG-AML: log(1 + degree)
   as the only node feature, a 1- and a 2-layer model (one vs two hops), fixed hyperparameters (the
   `gnn` config block, no Optuna). Same rows and split as each window cell (the rows come from the window store,
@@ -363,6 +364,8 @@ DS=AMLWorld           # then repeat with AMLSim, Tide
   bash slurm/submit.sh slurm/train_baseline_nn.slurm $DS --dependency=afterok:$WINDOWS       # MLP
   bash slurm/submit.sh slurm/train_local.slurm $DS --dependency=afterok:$WINDOWS             # local view
   bash slurm/submit.sh slurm/train_local_nn.slurm $DS --dependency=afterok:$WINDOWS
+  bash slurm/submit.sh slurm/train_baseline.slurm $DS --dependency=afterok:$WINDOWS --array=0-22:2 --export=ALL,SPARTA_BASELINE_VIEW=stacked     # stacked nowcast
+  bash slurm/submit.sh slurm/train_baseline_nn.slurm $DS --dependency=afterok:$WINDOWS --array=0-22:2 --export=ALL,SPARTA_BASELINE_VIEW=stacked
 )
 ```
 
@@ -371,7 +374,7 @@ Job names get an `_o1` suffix (`slurm/submit.sh`). **Not run for order 1** — t
 3×3 picture, so the paper's CNN-LSTM has no first-order counterpart) and `train_gnn.slurm`
 (GraphSAGE uses only log-degree; its order-2 results are the reference). Audit and monitor the
 order-1 sweep with the same env: `SPARTA_ORDER=1 bash slurm/missing_runs.sh AMLSim` /
-`SPARTA_ORDER=1 bash slurm/status.sh` (CNN-seq/GNN are left out of the audit). Resubmission commands
+`SPARTA_ORDER=1 bash slurm/status.sh` (CNN-seq/GNN are left out of the audit; the Stacked-* nowcast baselines are in it). Resubmission commands
 it prints carry the `SPARTA_ORDER=1` prefix. `missing_runs.sh` also has a **prerequisite guard**: a cell whose
 tag has no stamped features or no current window store gets no `->` command; a `GUARD` note on stderr says which
 stage to run first. When extraction → build → training are submitted in the *same* command (the block above with

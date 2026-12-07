@@ -155,7 +155,9 @@ def bootstrap_cells(n_boot, only=None, seed=1997):
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    # The header above is a comment block, not a docstring, so __doc__ is None here.
+    ap = argparse.ArgumentParser(description="Pair order-1 (_o1) results with their order-2 twins "
+                                             "and report the gain of the second hop.")
     ap.add_argument("--bootstrap", type=int, default=0, metavar="B",
                     help="paired bootstrap replicates over the shared test rows (0 = off; slow on AMLWorld)")
     ap.add_argument("--only", default="", help="comma-separated datasets to bootstrap (default: all)")
