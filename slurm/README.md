@@ -240,8 +240,15 @@ the mean is still low, raise `PACK`/`--cpus-per-task`/`--mem` together. All pack
 job's wall time, so each does fewer trials per job; resubmit top-ups via `missing_runs.sh`.
 The `pack_gpu.slurm` header lists the knobs and sizing (forecast baseline-MLP cells need ~53 GB
 each — pack at most 2). The conda env's PyTorch (2.9.1+cu128) has kernels for sm_70+ only, so
-P100s (sm_60) cannot be used; V100/A100/H100 can. To let pending wice jobs start on whichever of
-A100/H100 frees first: `scontrol update -M wice JobId=<id> Partition=gpu_a100,gpu_h100`.
+P100s (sm_60) cannot be used; V100/A100/H100 can. To let a GPU job start on whichever of them frees
+first, submit it with `--partition=gpu_v100,gpu_a100,gpu_h100 --cpus-per-task=4`: a job that lists
+several partitions must fit all of them, and V100 allows 4 cores and 84000 MiB per GPU (A100 18 /
+126000, H100 16 / 187200); `sbatch --test-only` shows whether it is accepted and where it would start.
+A pending job can be moved in place with `scontrol update -M wice JobId=<id>
+Partition=gpu_v100,gpu_a100,gpu_h100` (8-core jobs: `gpu_a100,gpu_h100`), but on 2026-11-27 wice refused
+that for every pending array with "Requested time limit is invalid". Then cancel the pending tasks and
+resubmit them through `missing_runs.sh` with the flags above, once no GPU cell is still queued or running
+(the audit sees files, not the queue).
 
 **Wall times are capped at 6 h** across every script (queue priority; the old 24 h requests
 were also what the VSC resource-usage warnings flagged). The Optuna jobs absorb that fine —
@@ -318,12 +325,13 @@ Cells finished **before** the predictions tables existed (but already on the cur
 env, but no Optuna and no training. Sequence/CNN models reload their `.pt`; XGBoost / MLP are
 refit once from the stored `results/tuning/*_best_params.json`; IsolationForest is refit (fixed
 params). Metrics `.txt` / params JSON are left untouched, and the reproduced AUC-PR / AUC-ROC are
-printed next to the stored ones (`MATCH` / `DIFF`) as a check. `sbatch` forwards the env, so:
+printed next to the stored ones (`MATCH` / `DIFF`) as a check. wICE does not forward the submitting shell's
+environment by default, so pass the switch with `--export`:
 
 ```bash
 python scripts/missing_predictions.py --list                    # what still lacks a table
-SPARTA_RESCORE=1 sbatch --time=01:00:00 slurm/train_lstm.slurm AMLWorld lstm   # GPU, minutes
-SPARTA_RESCORE=1 sbatch --time=02:00:00 slurm/train_baseline.slurm AMLWorld xgboost
+sbatch --export=ALL,SPARTA_RESCORE=1 --time=01:00:00 slurm/train_lstm.slurm AMLWorld lstm   # GPU, minutes
+sbatch --export=ALL,SPARTA_RESCORE=1 --time=02:00:00 slurm/train_baseline.slurm AMLWorld xgboost
 ```
 
 Use the **same fan-out selection** as the original run (the model argument /
@@ -348,9 +356,13 @@ windowed only: the static first-order variant went away with the static family.
 `SPARTA_ORDER=1` adds an `_o1` infix to the run tag (`d1_echo3` → `d1_echo3_o1`, **before** `_K…`).
 That one infix separates the feature dir, the window store, every Optuna study / `.db` / `_best_trial.pt`,
 models, predictions and metrics from the order-2 ones, so nothing is reused or overwritten; order-2 names are unchanged.
-sbatch forwards the environment, so prefix the submissions (or run the block in a subshell — do
-**not** leave `SPARTA_ORDER=1` exported in your login shell, or your next order-2 submission
-silently becomes order 1):
+The order reaches a job only through its environment, and **wICE does not forward the submitting shell's
+environment by default**: a plain `SPARTA_ORDER=1 sbatch ...` starts the job without `SPARTA_ORDER`, so it
+silently runs order 2 and rewrites the order-2 outputs (what the 2026-12-11 smoke test did). Every order-1
+`sbatch` therefore needs `--export=ALL` (or `--export=ALL,...`) on its command line; `slurm/submit.sh` and the
+commands `missing_runs.sh` prints add it for you. Set the order in a subshell (do **not** leave `SPARTA_ORDER=1`
+exported in your login shell, or your next order-2 submission becomes order 1) and check the first log line of
+each job: it must say `tag=..._o1`.
 
 ```bash
 cd $VSC_DATA/SPaRTA

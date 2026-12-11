@@ -38,8 +38,10 @@ DATASETS=(AMLWorld AMLSim Tide)
 # Neighbourhood ORDER of the SPaRTA features (src/utils/setup.py:resolve_order):
 #   2 (default) = the paper's features, 3x3 picture of the 2-hop ego network (90 columns)
 #   1           = the first-order baseline: only the node's own in-/out-edges (20 columns)
-# Pick it per submission: `SPARTA_ORDER=1 bash slurm/submit.sh <script> <Dataset>` (sbatch forwards
-# the environment). ORDER_SUFFIX is the infix the python side puts in the run tag ("" or "_o1"),
+# Pick it per submission: `SPARTA_ORDER=1 bash slurm/submit.sh <script> <Dataset>`. wICE does NOT forward
+# the submitting shell's environment by default, so a plain `SPARTA_ORDER=1 sbatch ...` runs ORDER 2:
+# order-1 submissions need --export=ALL (submit.sh and missing_runs.sh's commands add it).
+# ORDER_SUFFIX is the infix the python side puts in the run tag ("" or "_o1"),
 # so SPARTA_RUN_TAG below keeps matching src/utils/setup.py:run_tag. The grid
 # itself (tags, K, tasks, array ranges) is the same for both orders.
 SPARTA_ORDER="${SPARTA_ORDER:-2}"

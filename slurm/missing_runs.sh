@@ -86,8 +86,14 @@ if [[ "$SPARTA_ORDER" == "1" ]]; then
             Local-XGBoost Local-NeuralNetwork Local-IsolationForest
             Stacked-XGBoost Stacked-NeuralNetwork Stacked-IsolationForest"
     SUBMIT_ENV="SPARTA_ORDER=1 "      # prefix for the printed resubmission commands
+    # wICE does NOT forward the submitting shell's environment by default: a plain
+    # `SPARTA_ORDER=1 sbatch ...` starts the job WITHOUT SPARTA_ORDER, so it silently runs order 2
+    # and rewrites the order-2 outputs (smoke test 63208890-93, 2026-12-11). Every order-1 command
+    # therefore carries an explicit --export=ALL (unless its own --export=ALL,... already does).
+    ORDER_EXPORT="--export=ALL "
 else
     SUBMIT_ENV=""
+    ORDER_EXPORT=""
 fi
 TOTAL=$((N_TIMING * N_K * N_TASK))
 
@@ -338,7 +344,10 @@ for ds in "${datasets[@]}"; do
         rerun=""
         [ -n "$ready" ] && rerun=$(_sorted "$ready")
         if [ -n "$rerun" ]; then
-            cmd="${SUBMIT_ENV}sbatch --array=${rerun} $(_submit_of "$model" "$ds")"
+            sub=$(_submit_of "$model" "$ds")
+            exp="$ORDER_EXPORT"
+            case "$sub" in --export=ALL*) exp="" ;; esac     # the Stacked-* commands bring their own
+            cmd="${SUBMIT_ENV}sbatch ${exp}--array=${rerun} ${sub}"
             # GraphSAGE-1L and GraphSAGE-2L are trained by ONE train_gnn.slurm task, so both models
             # map to the same command: print it once, or a pipe into `bash` submits it twice.
             case "$printed" in

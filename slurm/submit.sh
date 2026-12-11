@@ -55,8 +55,12 @@ if [[ "$base" == build_windows && "${SPARTA_SKIP_LABEL_CHECK:-0}" != "1" ]]; the
     fi
 fi
 
-# SPARTA_ORDER=1 (first-order baseline) is forwarded by sbatch's default --export=ALL; mark the
-# job name too, so squeue / notification emails tell the two sweeps apart.
-order_tag=""
-[[ "${SPARTA_ORDER:-2}" == "1" ]] && order_tag="_o1"
-exec sbatch --job-name="${base}_${dataset}${order_tag}" "$@" "$script" "$dataset"
+# SPARTA_ORDER=1 (first-order baseline) reaches the job only through the environment, and wICE does
+# NOT forward the submitting shell's environment by default (a plain `SPARTA_ORDER=1 sbatch ...`
+# silently runs order 2 and rewrites the order-2 outputs). So order 1 gets an explicit --export=ALL,
+# placed BEFORE "$@" so a caller's own --export still wins. The job name is marked too, so squeue /
+# notification emails tell the two sweeps apart.
+order_tag="" order_export=()
+[[ "${SPARTA_ORDER:-2}" == "1" ]] && { order_tag="_o1"; order_export=(--export=ALL); }
+# ${arr[@]+...}: an empty array is "unbound" under set -u in bash < 4.4.
+exec sbatch --job-name="${base}_${dataset}${order_tag}" ${order_export[@]+"${order_export[@]}"} "$@" "$script" "$dataset"
