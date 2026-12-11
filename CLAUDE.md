@@ -167,7 +167,10 @@ in the anchor-label revision, so every model of a dataset is scored on the same 
   (YAML loader, `resolve_*` env helpers, `run_tag`, Optuna helpers, the label marker).
 - **Reporting and audit** — `scripts/collect_results.py` → `results/experiments/summary.csv` (schema below),
   `scripts/extra_metrics.py` → `extra_metrics.csv`, [scripts/audit_test_sets.py](scripts/audit_test_sets.py) →
-  asserts the one-test-set-per-dataset invariant (see "Node labels"), `slurm/status.sh` / `missing_runs.sh` /
+  asserts the one-test-set-per-dataset invariant (see "Node labels"),
+  [scripts/audit_duplicate_runs.py](scripts/audit_duplicate_runs.py) → finds cells run by two jobs (Optuna studies
+  with time-overlapping trials or over budget; metrics `.txt` whose AUC-PR differs from its predictions `.parquet`),
+  `slurm/status.sh` / `missing_runs.sh` /
   `scripts/missing_predictions.py` for monitoring. Checks: [tests/test_reporting_views.py](tests/test_reporting_views.py).
 - **Notebooks** — exploratory in `notebooks/`; not part of the experimental pipeline.
   `notebooks/results_overview.ipynb` reads `summary.csv` (and `extra_metrics.csv`) only.
